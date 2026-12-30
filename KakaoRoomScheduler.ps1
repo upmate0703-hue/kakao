@@ -1973,6 +1973,16 @@ function Test-KakaoReady([bool]$Restore = $false, [bool]$NeedSearch = $false) {
         return [pscustomobject]@{ Ok = $false; Reason = $reason; Layout = $null }
     }
     $layout = Get-KakaoLayout $main
+    # 로그인하면 친구 목록이 먼저 뜹니다. 그대로 읽으면 친구 이름을 채팅방으로 알게 됩니다.
+    if ($Restore -and $layout.ViewName -match '^(ContactListView|MoreView)') {
+        $moved = $false
+        try { $moved = [bool](Enter-ChatListTab) } catch { }
+        if (-not $moved) {
+            return [pscustomobject]@{ Ok = $false; Reason = '카카오톡에 친구 목록이 열려 있습니다. 채팅 탭을 눌러 채팅방 목록이 보이게 해 주세요.'; Layout = $layout }
+        }
+        $main = Get-MainKakaoWindow
+        $layout = Get-KakaoLayout $main
+    }
     if ($null -eq $layout.List) {
         return [pscustomobject]@{ Ok = $false; Reason = '채팅방 목록 영역을 찾지 못했습니다. 카카오톡에서 채팅 또는 오픈채팅 탭을 눌러 목록이 보이게 해 주세요.'; Layout = $layout }
     }
@@ -6504,10 +6514,6 @@ function Invoke-Broadcast([string[]]$Targets = $null, [bool]$Resume = $false) {
     # 목록에서 찾아야 할 방이 있을 때만 카카오톡 메인 창이 필요합니다.
     $mainWindow = $null
     $ready = $null
-    # 친구 탭이나 더보기 탭이 열려 있으면 방을 찾지 못합니다. 채팅 탭으로 옮겨 둡니다.
-    if ($notOpen.Count -gt 0) {
-        try { if ((Get-KakaoLayout (Get-MainKakaoWindow $true)).ViewName -match '^(ContactListView|MoreView)') { [void](Enter-ChatListTab) } } catch { }
-    }
     try { $ready = Test-KakaoReady $true $false } catch { $ready = $null }
     if ($null -ne $ready -and $ready.Ok) {
         $mainWindow = $ready.Layout.Main
@@ -6970,10 +6976,30 @@ function Submit-KakaoLogin([object]$State, [object]$Account, [bool]$RealKey) {
 function Test-ChatListShown {
     try { return [bool](Get-KakaoLayout (Get-MainKakaoWindow)).IsChatList } catch { return $false }
 }
+# 요즘 카카오톡은 탭이 왼쪽에 글자 없는 그림으로 있습니다. 위에서부터 친구, 채팅, 더보기 차례입니다.
+# 화면 배율이 달라도 맞도록 그림 줄의 너비로 자리를 셉니다. (실제 창: 너비 65, 채팅 그림은 위에서 86)
+function Get-ChatIconPoint([object[]]$Children) {
+    $base = @($Children | Where-Object { $_.Visible -and $_.Title -like 'OnlineMainView_0x*' }) | Select-Object -First 1
+    $view = @($Children | Where-Object { $_.Visible -and $_.Title -match 'View_0x' -and $_.Title -notmatch 'MainView|LockMode' -and $_.Width -ge 150 -and $_.Height -ge 150 }) | Select-Object -First 1
+    if ($null -eq $base -or $null -eq $view) { return $null }
+    $rail = $view.Rect.Left - $base.Rect.Left
+    if ($rail -lt 40 -or $rail -gt 220 -or $rail -gt ($base.Width * 0.5)) { return $null }
+    return [pscustomobject]@{ X = $base.Rect.Left + [int]($rail * 0.5); Y = $base.Rect.Top + [int]($rail * 1.32) }
+}
 function Enter-ChatListTab {
     $main = Get-MainKakaoWindow $true
     if ($null -eq $main) { return $false }
     if (Test-ChatListShown) { return $true }
+    # 그림을 누르는 것이 먼저입니다. 카카오톡이 맨 앞에 있지 않아도 됩니다.
+    $icon = $null
+    try { $icon = Get-ChatIconPoint @([NativeKakao]::GetChildWindows($main.Handle)) } catch { }
+    if ($null -ne $icon) {
+        Invoke-PointClick $icon.X $icon.Y
+        for ($wait = 0; $wait -lt 5; $wait++) {
+            Start-Sleep -Milliseconds 250
+            if (Test-ChatListShown) { return $true }
+        }
+    }
     if (Enter-KakaoForeground $main) {
         [NativeKakao]::PressCtrlKey(0x32)
         Start-Sleep -Milliseconds 700
@@ -7044,9 +7070,13 @@ function Invoke-KakaoWatchTick([datetime]$Now = (Get-Date)) {
         if ($w.Phase -ne 'settling') { Set-WatchPhase 'settling' $(if ($st.Hidden) { '카카오톡 창이 아직 숨어 있습니다. 로그인 화면이 뜨는지 지켜봅니다.' } else { '로그인된 것을 확인했습니다. 목록이 뜨기를 기다립니다.' }) $Now; return }
         if ($age -lt $(if ($st.Hidden) { 20 } else { 8 })) { return }
         if ($w.Acted -and -not (Enter-ChatListTab)) {
+            # 막 로그인한 뒤에는 목록이 늦게 그려지기도 합니다. 몇 번 더 눌러 봅니다.
+            $w.TabTries++
+            if ($w.TabTries -lt 5) { return }
             Write-RunLog '카카오톡 자동 복구: 채팅 탭으로 옮기지 못했습니다. 카카오톡에서 채팅 탭을 한 번 눌러 주세요.'
         }
         $w.SeenPid = $st.ProcessId
+        $w.TabTries = 0
         $w.Acted = $false
         $w.Manual = $false
         $w.ForSend = $false
@@ -9019,6 +9049,14 @@ if ($SelfTest) {
                 if ($got.State -ne $shape.Want) { throw "카카오톡 화면을 $($shape.Want) 로 봐야 하는데 $($got.State) 로 보았습니다" }
                 if ($got.State -eq 'login' -and $got.IdBox.Title -ne 'id') { throw '아이디 칸과 비밀번호 칸을 바꿔 보았습니다' }
             }
+
+            # 채팅 그림의 자리. 실제 창에서 눌러 확인한 값입니다. (메인 1,31 / 목록 왼쪽 66 -> 33,117)
+            $railKids = @((New-Kid 'EVA_ChildWindow' 'OnlineMainView_0x1' $true 390 503 31), (New-Kid 'EVA_Window' 'ContactListView_0x2' $true 325 503 31))
+            $railKids[0].Rect.Left = 1; $railKids[1].Rect.Left = 66
+            $icon = Get-ChatIconPoint $railKids
+            if ($null -eq $icon -or [Math]::Abs($icon.X - 33) -gt 3 -or [Math]::Abs($icon.Y - 117) -gt 3) { throw '채팅 그림의 자리를 잘못 셌습니다' }
+            $railKids[1].Rect.Left = 1
+            if ($null -ne (Get-ChatIconPoint $railKids)) { throw '왼쪽에 그림 줄이 없는데 누르려 했습니다' }
 
             # 되풀이 제한. 시계를 손으로 돌려 가며 봅니다.
             $script:fakeWatch = @{ State = 'ready'; Pid = 100; Launch = 0; Login = 0; Tab = 0; Resumed = 0; Hidden = $false }
@@ -14061,6 +14099,17 @@ $limitTimer.Start()
 # ---------------------------------------------------------------------------
 # 시작 화면 (순차 점검)
 # ---------------------------------------------------------------------------
+# 시작 화면의 [다시 확인] 을 대신 눌러도 되는지 봅니다.
+# 자동 로그인이 아직 움직이는 중이면 끝날 때까지 기다립니다.
+function Test-SplashRetry {
+    try {
+        if ($script:watch.Phase -notin @('idle', 'halted', 'loggedout')) { return $false }
+        $st = Get-KakaoState
+        if ($st.State -ne 'ready' -or $st.Hidden) { return $false }
+        return [bool](Test-KakaoReady $true $false).Ok
+    } catch { return $false }
+}
+
 function Show-SplashScreen {
     $splash = New-Object System.Windows.Forms.Form
     try { if ($null -ne $script:appIcon) { $splash.Icon = $script:appIcon } } catch { }
@@ -14168,7 +14217,13 @@ function Show-SplashScreen {
     & $setStep 'kakao' '진행' ''
     Start-Sleep -Milliseconds 200
     $instances = @(Get-KakaoMainWindows)
-    if ($instances.Count -eq 0) {
+    # 로그인 전에도 숨은 메인 창이 있어, 창만 세면 로그인된 줄 압니다.
+    $atLogin = $false
+    try { $atLogin = ((Get-KakaoState).State -eq 'login') } catch { }
+    if ($atLogin) {
+        $instances = @()
+        & $setStep 'kakao' '실패' '로그인 화면입니다. 로그인되면 저절로 다시 확인합니다.'
+    } elseif ($instances.Count -eq 0) {
         & $setStep 'kakao' '실패' 'PC 카카오톡을 실행해 주세요.'
     } else {
         & $setStep 'kakao' '확인' "카카오톡 $($instances.Count)개를 찾았습니다."
@@ -14178,7 +14233,7 @@ function Show-SplashScreen {
     & $setStep 'instance' '진행' ''
     Start-Sleep -Milliseconds 150
     if ($instances.Count -eq 0) {
-        & $setStep 'instance' '실패' '카카오톡을 먼저 실행해 주세요.'
+        & $setStep 'instance' '실패' $(if ($atLogin) { '로그인을 기다립니다.' } else { '카카오톡을 먼저 실행해 주세요.' })
     } else {
         if ($instances.Count -gt 1) {
             $names = @($instances | ForEach-Object { Get-KakaoInstanceLabel $_ })
@@ -14201,7 +14256,11 @@ function Show-SplashScreen {
             & $setStep 'instance' '실패' '창이 닫혀 있습니다. 트레이의 카카오톡 아이콘을 눌러 창을 열어 주세요.'
         } else {
             $layout = Get-KakaoLayout $main
-            if ($null -eq $layout.List) {
+            # 켜자마자는 친구 목록입니다. 채팅 탭으로 옮겨 둡니다.
+            if ($layout.ViewName -match '^(ContactListView|MoreView)') {
+                try { [void](Enter-ChatListTab); $layout = Get-KakaoLayout (Get-MainKakaoWindow) } catch { }
+            }
+            if ($null -eq $layout.List -or $layout.ViewName -match '^(ContactListView|MoreView)') {
                 & $setStep 'instance' '실패' '채팅 목록이 보이지 않습니다. 카카오톡에서 채팅 탭을 눌러 주세요.'
             } else {
                 $tab = ''
@@ -14250,7 +14309,17 @@ function Show-SplashScreen {
     $btnQuit.Add_Click({ $script:splashResult = 'quit'; $splash.Close() })
     $btnRetry.Add_Click({ $script:splashResult = 'retry'; $splash.Close() })
 
-    while ($splash.Visible) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
+    # 카카오톡 때문에 멈춰 있으면, 로그인되어 채팅방 목록이 보이는 대로 [다시 확인] 을 대신 누릅니다.
+    $kakaoWait = (-not $mustUpdate -and ($script:splashState['kakao'].Status -ne '확인' -or $script:splashState['instance'].Status -ne '확인'))
+    $nextLook = (Get-Date).AddSeconds(2)
+    while ($splash.Visible) {
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 40
+        if ($kakaoWait -and $splash.Visible -and (Get-Date) -ge $nextLook) {
+            if (Test-SplashRetry) { $script:splashResult = 'auto'; $splash.Close() }
+            $nextLook = (Get-Date).AddSeconds(2)
+        }
+    }
     $splash.Dispose()
     return $script:splashResult
 }
@@ -14513,8 +14582,11 @@ $script:form.Add_Shown({
     # 카카오톡이 꺼져 있으면 시작 화면이 떠 있는 동안에도 켜고 로그인합니다.
     $watchTimer.Start()
     # 시작 화면에서 순서대로 점검합니다. 문제가 있으면 다음 화면으로 넘어가지 않습니다.
+    $autoRetry = 0
     for ($attempt = 0; $attempt -lt 6; $attempt++) {
         $result = Show-SplashScreen
+        # 저절로 다시 확인한 것은 횟수에 넣지 않습니다.
+        if ($result -eq 'auto' -and $autoRetry -lt 20) { $autoRetry++; $attempt--; continue }
         if ($result -eq 'start') { break }
         if ($result -eq 'quit') { $script:armed = $false; $script:form.Close(); return }
         if ($result -eq 'retry' -and $null -ne $script:latestRelease) {
