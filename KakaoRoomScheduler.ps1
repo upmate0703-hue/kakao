@@ -5711,7 +5711,10 @@ function Invoke-ListPass([object]$Pending, [object]$Content, [int]$MaxPages,
 
             $script:strictTitleMatch = $true
             $ok = $false
-            try { $ok = [bool](Send-ToChatWindow $chat $openedName $Content $true $openedKey) }
+            # 목록에서 찾아 연 방도 '발송 뒤 채팅방을 열어 둡니다' 를 따릅니다.
+            # 예전에는 이 설정을 보지 않고 늘 닫아서, 다음 회차마다 목록을 다시 뒤졌습니다.
+            $closeIt = (-not [bool]$script:config.KeepRoomsOpen) -or [bool]$Content.DryRun
+            try { $ok = [bool](Send-ToChatWindow $chat $openedName $Content $closeIt $openedKey) }
             catch {
                 $ok = $false
                 $script:lastSendProblem = 'SEND_ERROR — ' + $_.Exception.Message
@@ -5731,6 +5734,8 @@ function Invoke-ListPass([object]$Pending, [object]$Content, [int]$MaxPages,
                 if (-not $why) { $why = 'SEND_FAILED 까닭을 알 수 없습니다.' }
                 $Reasons[$openedKey] = $why
                 Set-SendProgress $openedKey '재시도' $why
+                # 실패한 방은 닫습니다. 열린 채로 두면 다음 회차에 줄을 눌러도 새 창이 뜨지 않아 다시 보내지 못합니다.
+                if (-not $closeIt) { try { Close-ChatWindow $chat } catch { } }
             }
             # 한 방이 끝날 때마다 적어 둡니다. 중간에 꺼져도 여기까지는 남습니다.
             Save-RunProgress $Content
@@ -6697,6 +6702,8 @@ function New-KakaoWatch {
         Phase = 'idle'
         PhaseAt = [datetime]::MinValue
         LoginTries = 0
+        # 입력칸에 글자가 들어가지 않아 다시 넣어 본 횟수
+        FieldTries = 0
         LaunchTries = 0
         # 로그인된 것을 마지막으로 본 카카오톡의 실행 번호
         SeenPid = 0
@@ -6959,7 +6966,7 @@ function Submit-KakaoLogin([object]$State, [object]$Account, [bool]$RealKey) {
                 Start-Sleep -Milliseconds 50
             }
         }
-        if (-not (Set-LoginField $pwBox $secret $true $RealKey)) { return '비밀번호 칸에 글자가 들어가지 않았습니다.' }
+        if (-not (Set-LoginField $pwBox $secret $true $RealKey)) { [NativeKakao]::SetControlText($pwBox, ''); return '비밀번호 칸에 글자가 들어가지 않았습니다.' }
     } finally { $secret = $null }
     if ($RealKey -and (Enter-KakaoForeground $State.Window)) {
         [NativeKakao]::ClickControl($pwBox, [int](($r.Left + $r.Right) / 2), [int](($r.Top + $r.Bottom) / 2), $false)
@@ -7035,6 +7042,7 @@ function Enter-WatchRecovery([datetime]$Now) {
     $w.History = @(@($w.History) + $Now)
     $w.Acted = $true
     $w.LoginTries = 0
+    $w.FieldTries = 0
     $w.LaunchTries = 0
     $w.TabTries = 0
     return $true
@@ -7141,8 +7149,17 @@ function Invoke-KakaoWatchTick([datetime]$Now = (Get-Date)) {
     if ($null -eq $account) { Stop-KakaoWatch '사용할 계정이 없습니다. [계정 관리] 에서 계정을 등록해 주세요' $Now; return }
     if (-not (Enter-WatchRecovery $Now)) { return }
     if ($w.LoginTries -ge $script:WatchMaxLogin) { Stop-KakaoWatch '로그인을 이미 두 번 해 보았습니다' $Now; return }
+    # 앞서 비워 둔 비밀번호 칸에 글자가 있으면 직접 적고 계신 것입니다. 지우지 않고 기다립니다.
+    if ($w.FieldTries -gt 0 -and $age -lt 60 -and $null -ne $st.PwBox -and [NativeKakao]::TextLength([IntPtr]$st.PwBox.Handle) -gt 0) { return }
     $w.LoginTries++
-    $problem = Submit-KakaoLogin $st $account ($w.LoginTries -gt 1)
+    $problem = Submit-KakaoLogin $st $account ($w.LoginTries -gt 1 -or $w.FieldTries -gt 0)
+    # 글자가 안 들어간 것은 로그인을 누르기 전입니다. 계정이 잠길 일이 없으니 몇 번 더 넣어 봅니다.
+    if ($problem -like '*칸에 글자가 들어가지 않았습니다*' -and $w.FieldTries -lt 3) {
+        $w.FieldTries++
+        $w.LoginTries--
+        Set-WatchPhase 'login' "$problem 잠시 뒤 다시 넣어 봅니다. ($($w.FieldTries)/3)" $Now
+        return
+    }
     if ($problem) { Stop-KakaoWatch $problem $Now; return }
     Set-WatchPhase 'submitted' "'$($account.Name)' 계정으로 로그인을 눌렀습니다. ($($w.LoginTries)/$($script:WatchMaxLogin))" $Now
 }
@@ -8597,16 +8614,16 @@ if ($SelfTest) {
         if ((@($script:fakeOpen) -contains $Room) -and $CloseWhenDone) {
             throw "'$Room' 은(는) 사용자가 열어 둔 창인데 닫으려 했습니다"
         }
-        # 우리가 목록에서 연 창은 닫아야 합니다.
-        if ((@($script:fakeOpen) -notcontains $Room) -and (-not $CloseWhenDone)) {
-            throw "'$Room' 은(는) 우리가 연 창인데 닫지 않았습니다"
+        # 우리가 목록에서 연 창은 설정을 따라야 합니다.
+        if ((@($script:fakeOpen) -notcontains $Room) -and ($CloseWhenDone -eq [bool]$script:config.KeepRoomsOpen)) {
+            throw "'$Room' 은(는) 우리가 연 창인데 '발송 뒤 채팅방을 열어 둡니다' 설정을 따르지 않았습니다"
         }
         if ($script:fakeFail.ContainsKey($Room) -and $script:fakeFail[$Room] -gt 0) {
             $script:fakeFail[$Room] = $script:fakeFail[$Room] - 1
             $script:lastSendProblem = 'SEND_VERIFY_FAILED — 모의 실패'
             return $false
         }
-        if (-not $CloseWhenDone) { $script:fakeOpenSent = @($script:fakeOpenSent) + $Room }
+        if (@($script:fakeOpen) -contains $Room) { $script:fakeOpenSent = @($script:fakeOpenSent) + $Room }
         $script:fakeSendLog = @($script:fakeSendLog) + $Room
         return $true
     }
@@ -9059,10 +9076,10 @@ if ($SelfTest) {
             if ($null -ne (Get-ChatIconPoint $railKids)) { throw '왼쪽에 그림 줄이 없는데 누르려 했습니다' }
 
             # 되풀이 제한. 시계를 손으로 돌려 가며 봅니다.
-            $script:fakeWatch = @{ State = 'ready'; Pid = 100; Launch = 0; Login = 0; Tab = 0; Resumed = 0; Hidden = $false }
+            $script:fakeWatch = @{ State = 'ready'; Pid = 100; Launch = 0; Login = 0; Tab = 0; Resumed = 0; Hidden = $false; FieldFail = 0 }
             function Get-KakaoState { return [pscustomobject]@{ State = $script:fakeWatch.State; ProcessId = $script:fakeWatch.Pid; Window = $null; IdBox = $null; PwBox = $null; Hidden = $script:fakeWatch.Hidden } }
             function Start-KakaoTalk { $script:fakeWatch.Launch++; return $true }
-            function Submit-KakaoLogin([object]$State, [object]$Account, [bool]$RealKey) { $script:fakeWatch.Login++; return '' }
+            function Submit-KakaoLogin([object]$State, [object]$Account, [bool]$RealKey) { $script:fakeWatch.Login++; if ($script:fakeWatch.FieldFail -gt 0) { $script:fakeWatch.FieldFail--; return '비밀번호 칸에 글자가 들어가지 않았습니다.' }; return '' }
             function Enter-ChatListTab { $script:fakeWatch.Tab++; return $true }
             function Resume-KakaoBroadcast([datetime]$Now) { $script:fakeWatch.Resumed++; $script:watch.Resume = $null }
             function Save-KakaoExePath([int]$ProcessId) { }
@@ -9070,6 +9087,19 @@ if ($SelfTest) {
             function Write-RunLog([string]$Text) { }
             $script:clock = Get-Date
             function Step([int]$Seconds) { for ($s = 0; $s -lt $Seconds; $s += 3) { $script:clock = $script:clock.AddSeconds(3); Invoke-KakaoWatchTick $script:clock } }
+
+            # 입력칸에 글자가 안 들어가면 다시 넣어 보고, 끝내 안 되면 멈춥니다
+            $script:fakeWatch.State = 'login'
+            foreach ($case in @(@(2, 3, 'submitted', 1), @(99, 4, 'halted', 1))) {
+                $script:watch = New-KakaoWatch
+                $script:watch.Manual = $true
+                $script:fakeWatch.Login = 0; $script:fakeWatch.FieldFail = $case[0]
+                Step 54
+                if ($script:fakeWatch.Login -ne $case[1] -or $script:watch.Phase -ne $case[2] -or $script:watch.LoginTries -ne $case[3]) {
+                    throw "입력칸 다시 넣기가 다릅니다: $($script:fakeWatch.Login)번 / $($script:watch.Phase) / $($script:watch.LoginTries)"
+                }
+            }
+            $script:fakeWatch.State = 'ready'; $script:fakeWatch.Login = 0; $script:fakeWatch.FieldFail = 0
 
             $script:watch = New-KakaoWatch
             Step 3
