@@ -394,6 +394,11 @@ public static class NativeKakao {
         return buffer.ToString();
     }
 
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] static extern int GetWindowLong(IntPtr hWnd, int index);
+    // 비밀번호 칸(ES_PASSWORD)인지 봅니다.
+    public static bool IsPasswordBox(IntPtr hWnd) { return (GetWindowLong(hWnd, -16) & 0x20) != 0; }
+    public static int TextLength(IntPtr hWnd) { return (int)SendMessage(hWnd, WM_GETTEXTLENGTH, IntPtr.Zero, IntPtr.Zero); }
+
     public static void PasteInto(IntPtr hWnd) {
         SendMessage(hWnd, WM_PASTE, IntPtr.Zero, IntPtr.Zero);
     }
@@ -806,6 +811,11 @@ function New-DefaultConfig {
         # 여기에 적어 두어야 껐다 켜도 번호가 그대로 유지됩니다.
         #   Index(번호) / Tag(실행 파일 경로) / Pid(그때의 실행 번호)
         InstanceMap = @()
+        # 카카오톡이 튕기면 다시 켜고 로그인할지, 멈춘 발송을 이어서 보낼지 정합니다.
+        # 계정과 비밀번호는 여기가 아니라 accounts.json 에 암호화해 둡니다.
+        KakaoWatchEnabled = $false
+        KakaoAutoResume = $true
+        KakaoExePath = ''
         Calibration = [pscustomobject]@{
             SearchIconOffset = 0
         }
@@ -5915,6 +5925,7 @@ function Invoke-RosterSend([string[]]$Targets, [object]$Content, [int]$MaxPages,
         $name = [string]$key
         $why = 'ROOM_NOT_FOUND — 카카오톡 채팅 목록에서 이 방을 찾지 못했습니다.'
         if ($interrupted) { $why = 'STOPPED — 사용자가 멈춰서 이 방은 처리하지 못했습니다.' }
+        if ($script:kakaoLost) { $why = 'KAKAO_LOST — 카카오톡이 꺼져서 이 방은 처리하지 못했습니다.' }
         if ($reasons.ContainsKey($key)) { $why = [string]$reasons[$key] }
         $failed++
         Set-SendProgress $name '실패' $why
@@ -6073,6 +6084,7 @@ function Set-SendProgress([string]$Room, [string]$Status, [string]$Note) {
     }
     $script:progressRows[$name].Status = $Status
     $script:progressRows[$name].Note = [string]$Note
+    Watch-SendProgress $name $Status
     Update-ProgressView
 }
 
@@ -6350,6 +6362,7 @@ function Invoke-Broadcast([string[]]$Targets = $null, [bool]$Resume = $false) {
     }
     if ($rooms.Count -eq 0) { throw '보낼 채팅방을 한 개 이상 골라 주세요.' }
     if ($rooms.Count -gt 500) { throw '안전을 위해 한 번에 최대 500개 방까지만 처리합니다.' }
+    $script:runTargets = @($rooms)
     $dryRun = [bool]$script:config.DryRun
 
     $content = New-SendContent $dryRun
@@ -6429,6 +6442,7 @@ function Invoke-Broadcast([string[]]$Targets = $null, [bool]$Resume = $false) {
         $script:runStats = @{ Photos = 0; Files = 0; Messages = 0 }
         $script:runStartedAt = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
     }
+    $script:runRowsReady = $true
     $script:trackDelivery = $true
     # 실행을 시작할 때마다 다시 복사·붙여넣기부터 해 봅니다.
     # 지난 실행에서 안 됐다고 이번에도 안 된다는 법은 없습니다.
@@ -6568,6 +6582,540 @@ function Invoke-TestSend([bool]$DryRun) {
     }
     Write-RunLog ("$label 종료: {0}" -f $(if ($ok) { '성공' } else { '실패' }))
     return $ok
+}
+
+# ---------------------------------------------------------------------------
+# 카카오톡 계정과 자동 복구
+# ---------------------------------------------------------------------------
+# 카카오톡이 튕겨서 꺼지면 다시 켜고, 등록해 둔 계정으로 로그인한 뒤,
+# 멈춘 발송을 이어서 보냅니다.
+#
+# 지키는 것:
+#   · 비밀번호는 윈도우 암호화(DPAPI)로만 저장합니다. 이 PC 의 이 윈도우 계정에서만 풀립니다.
+#   · 비밀번호는 화면에도 실행 기록에도 남기지 않습니다.
+#   · 로그인은 한 번 복구할 때 두 번까지만 해 봅니다. 틀린 비밀번호를 되풀이하면 계정이 잠깁니다.
+#   · 켜져 있던 카카오톡이 로그아웃된 것은 되돌리지 않습니다.
+#     직접 로그아웃했거나 다른 PC 에서 로그인한 것이라, 되돌리면 서로 계속 밀어냅니다.
+#   · 튕긴 순간에 보내던 방은 다시 보내지 않습니다. 이미 갔을 수 있어 두 번 갈 수 있습니다.
+$script:AccountsPath = Join-Path $AppDir 'accounts.json'
+$script:accountStore = $null
+$script:WatchMaxLogin = 2
+$script:WatchMaxPerHour = 4
+
+function New-KakaoWatch {
+    return [pscustomobject]@{
+        # idle / lost / launching / login / submitted / settling / locked / loggedout / halted
+        Phase = 'idle'
+        PhaseAt = [datetime]::MinValue
+        LoginTries = 0
+        LaunchTries = 0
+        # 로그인된 것을 마지막으로 본 카카오톡의 실행 번호
+        SeenPid = 0
+        # 우리가 켜거나 로그인했는지. 그때만 채팅 탭으로 옮깁니다.
+        Acted = $false
+        # [지금 로그인] 을 눌렀는지. 자동 복구를 꺼 두었어도 한 번은 합니다.
+        Manual = $false
+        History = @()
+        Note = ''
+        Resume = $null
+        TabTries = 0
+    }
+}
+$script:watch = New-KakaoWatch
+$script:kakaoLost = $false
+$script:kakaoLostCheckAt = [datetime]::MinValue
+$script:runKakaoPid = 0
+$script:runTargets = @()
+$script:runRowsReady = $false
+$script:sendingRoom = ''
+$script:doubtRooms = (New-NameMap)
+
+function Protect-AccountSecret([string]$Plain) {
+    if (-not $Plain) { return '' }
+    $secure = New-Object System.Security.SecureString
+    foreach ($ch in $Plain.ToCharArray()) { $secure.AppendChar($ch) }
+    return (ConvertFrom-SecureString -SecureString $secure)
+}
+
+function Unprotect-AccountSecret([string]$Data) {
+    if (-not $Data) { return '' }
+    try {
+        $secure = ConvertTo-SecureString -String $Data -ErrorAction Stop
+        return (New-Object System.Net.NetworkCredential('', $secure)).Password
+    } catch { return '' }
+}
+
+function Get-AccountStore {
+    if ($null -ne $script:accountStore) { return $script:accountStore }
+    $store = [pscustomobject]@{ Version = 1; ActiveId = ''; Accounts = @() }
+    if (Test-Path -LiteralPath $script:AccountsPath) {
+        try {
+            $raw = Get-Content -LiteralPath $script:AccountsPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+            $rows = @()
+            foreach ($one in @($raw.Accounts)) {
+                if ($null -eq $one) { continue }
+                $rows += [pscustomobject]@{
+                    Id = [string]$one.Id; Name = [string]$one.Name
+                    LoginId = [string]$one.LoginId; Secret = [string]$one.Secret
+                }
+            }
+            $store.Accounts = @($rows)
+            $store.ActiveId = [string]$raw.ActiveId
+        } catch {
+            Write-RunLog '계정 파일(accounts.json)을 읽지 못했습니다. [계정 관리] 에서 다시 등록해 주세요.'
+        }
+    }
+    $script:accountStore = $store
+    return $store
+}
+
+function Save-AccountStore {
+    $json = (Get-AccountStore) | ConvertTo-Json -Depth 5
+    $temp = "$($script:AccountsPath).tmp"
+    Set-Content -LiteralPath $temp -Value $json -Encoding UTF8 -ErrorAction Stop
+    Move-Item -LiteralPath $temp -Destination $script:AccountsPath -Force -ErrorAction Stop
+}
+
+function Get-KakaoAccount([string]$Id) {
+    foreach ($one in @((Get-AccountStore).Accounts)) { if ($one.Id -eq $Id) { return $one } }
+    return $null
+}
+
+function Get-ActiveKakaoAccount { return (Get-KakaoAccount ([string](Get-AccountStore).ActiveId)) }
+
+# 계정을 새로 넣거나 고칩니다. 비밀번호를 비워 두면 저장된 것을 그대로 둡니다.
+function Set-KakaoAccount([string]$Id, [string]$Name, [string]$LoginId, [string]$Password) {
+    $store = Get-AccountStore
+    $login = $LoginId.Trim()
+    if (-not $login) { throw '카카오계정 아이디(이메일 또는 전화번호)를 적어 주세요.' }
+    $row = if ($Id) { Get-KakaoAccount $Id } else { $null }
+    if ($null -eq $row -and -not $Password) { throw '비밀번호를 적어 주세요.' }
+    # 아이디를 바꾸면 예전 비밀번호는 다른 계정의 것입니다.
+    if ($null -ne $row -and $row.LoginId -ne $login -and -not $Password) { throw '아이디를 바꾸셨습니다. 그 계정의 비밀번호도 적어 주세요.' }
+    foreach ($one in @($store.Accounts)) {
+        if ($one.LoginId -eq $login -and ($null -eq $row -or $one.Id -ne $row.Id)) { throw '이미 등록된 아이디입니다. 목록에서 골라 고쳐 주세요.' }
+    }
+    if ($null -eq $row) {
+        $row = [pscustomobject]@{ Id = [guid]::NewGuid().ToString('N'); Name = ''; LoginId = ''; Secret = '' }
+        $store.Accounts = @(@($store.Accounts) + $row)
+    }
+    $row.Name = if ($Name.Trim()) { $Name.Trim() } else { '이름 없음' }
+    $row.LoginId = $login
+    if ($Password) { $row.Secret = Protect-AccountSecret $Password }
+    if (-not (Get-ActiveKakaoAccount)) { $store.ActiveId = $row.Id }
+    Save-AccountStore
+    return $row.Id
+}
+
+function Remove-KakaoAccount([string]$Id) {
+    $store = Get-AccountStore
+    $store.Accounts = @(@($store.Accounts) | Where-Object { $_.Id -ne $Id })
+    if ($store.ActiveId -eq $Id) { $store.ActiveId = '' }
+    Save-AccountStore
+}
+
+# 지켜보는 일이 켜져 있는지 봅니다.
+# 카카오톡을 여러 개 쓸 때는 어느 계정이 꺼졌는지 가릴 수 없어 하지 않습니다.
+function Test-WatchEnabled {
+    try { return ([bool]$script:config.KakaoWatchEnabled -and -not (Test-MultiKakaoEnabled)) } catch { return $false }
+}
+
+# 카카오톡 창 모양을 보고 지금 어떤 상태인지 가립니다.
+#   none(꺼짐) / other(켜지는 중이거나 모르는 화면) / login(로그인 화면) / locked(잠금) / ready(로그인됨)
+# 규칙만 따로 떼어 두어야 카카오톡 없이도 시험할 수 있습니다.
+#
+# 로그인된 창에는 OnlineMainView 라는 자식 창이 있습니다. 로그인 화면에는 없고,
+# 대신 넓은 입력칸(Edit)이 위아래로 두 개 보입니다. 잠금 화면의 입력칸은 아주 작고 네 개입니다.
+function Resolve-KakaoState([bool]$HasProcess, [object[]]$Tops) {
+    $result = [pscustomobject]@{ State = 'none'; ProcessId = 0; Window = $null; IdBox = $null; PwBox = $null }
+    if (-not $HasProcess) { return $result }
+    $result.State = 'other'
+    $login = $null
+    foreach ($top in @($Tops)) {
+        if ($null -eq $top) { continue }
+        if ($top.Title -ne '카카오톡' -and $top.Title -ne 'KakaoTalk') { continue }
+        $kids = @($top.Children)
+        $online = @($kids | Where-Object { $_.Title -like 'OnlineMainView*' })
+        $lock = @($kids | Where-Object { $_.Title -like 'LockModeView*' -and $_.Visible -and $_.Width -ge 100 })
+        if ($online.Count -gt 0 -and (-not $top.Visible -or $online[0].Visible -or $lock.Count -gt 0)) {
+            $result.State = if ($lock.Count -gt 0) { 'locked' } else { 'ready' }
+            $result.Window = $top
+            $result.ProcessId = [int]$top.ProcessId
+            return $result
+        }
+        if (-not $top.Visible) { continue }
+        $edits = @($kids | Where-Object { $_.ClassName -eq 'Edit' -and $_.Visible -and $_.Width -ge 100 -and $_.Height -ge 10 } |
+            Sort-Object -Property @{ Expression = { $_.Rect.Top } })
+        if ($edits.Count -eq 2 -and $edits[1].Rect.Top -gt $edits[0].Rect.Top) { $login = @($top, $edits[0], $edits[1]) }
+    }
+    if ($null -ne $login) {
+        $result.State = 'login'
+        $result.Window = $login[0]
+        $result.ProcessId = [int]$login[0].ProcessId
+        $result.IdBox = $login[1]
+        $result.PwBox = $login[2]
+    }
+    return $result
+}
+
+function Get-KakaoState {
+    $procs = @(Get-KakaoProcesses)
+    $tops = @()
+    foreach ($proc in $procs) {
+        foreach ($window in [NativeKakao]::GetWindows($proc.Id)) {
+            if ($window.Title -ne '카카오톡' -and $window.Title -ne 'KakaoTalk') { continue }
+            $tops += [pscustomobject]@{
+                Handle = $window.Handle; ProcessId = $window.ProcessId; Title = $window.Title
+                Visible = $window.Visible; Children = @([NativeKakao]::GetChildWindows($window.Handle))
+            }
+        }
+    }
+    $state = Resolve-KakaoState ($procs.Count -gt 0) $tops
+    if ($state.ProcessId -eq 0 -and $procs.Count -gt 0) { $state.ProcessId = [int]$procs[0].Id }
+    return $state
+}
+
+# 카카오톡이 어디에 깔려 있는지 찾습니다. 켜져 있을 때 봐 둔 경로를 먼저 씁니다.
+function Get-KakaoExePath {
+    $paths = @([string]$script:config.KakaoExePath)
+    foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if ($base) { $paths += (Join-Path $base 'Kakao\KakaoTalk\KakaoTalk.exe') }
+    }
+    foreach ($path in $paths) {
+        if (-not $path) { continue }
+        if ([System.IO.Path]::GetFileName($path) -ne 'KakaoTalk.exe') { continue }
+        if (Test-Path -LiteralPath $path) { return $path }
+    }
+    return ''
+}
+
+function Start-KakaoTalk {
+    $path = Get-KakaoExePath
+    if (-not $path) { return $false }
+    try { Start-Process -FilePath $path -WorkingDirectory (Split-Path -Parent $path) -ErrorAction Stop; return $true }
+    catch { return $false }
+}
+
+# 입력칸 하나를 채우고 정말 들어갔는지 봅니다. 비밀번호 칸은 글자 수만 봅니다.
+function Set-LoginField([IntPtr]$Handle, [string]$Text, [bool]$Secret, [bool]$TypeFirst = $false) {
+    foreach ($way in $(if ($TypeFirst) { @('type', 'set') } else { @('set', 'type') })) {
+        [NativeKakao]::SetControlText($Handle, '')
+        if ($way -eq 'set') { [NativeKakao]::SetControlText($Handle, $Text) }
+        else { [NativeKakao]::TypeText($Handle, $Text) }
+        $until = (Get-Date).AddMilliseconds(1500)
+        while ((Get-Date) -lt $until) {
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 80
+            if ($Secret) { if ([NativeKakao]::TextLength($Handle) -eq $Text.Length) { return $true } }
+            elseif ([NativeKakao]::GetControlText($Handle) -ceq $Text) { return $true }
+        }
+    }
+    return $false
+}
+
+# 로그인 화면에 아이디와 비밀번호를 넣고 Enter 를 누릅니다.
+# 잘 넣었으면 빈 글자를, 아니면 까닭을 돌려줍니다. 비밀번호는 어디에도 적지 않습니다.
+function Submit-KakaoLogin([object]$State, [object]$Account, [bool]$RealKey) {
+    $idBox = [IntPtr]$State.IdBox.Handle
+    $pwBox = [IntPtr]$State.PwBox.Handle
+    # 위 칸이 비밀번호 칸이면 우리가 아는 화면이 아닙니다. 아이디를 엉뚱한 곳에 넣지 않습니다.
+    if ([NativeKakao]::IsPasswordBox($idBox)) { return '로그인 화면 모양이 달라 아이디 칸을 알아보지 못했습니다.' }
+    $secret = Unprotect-AccountSecret ([string]$Account.Secret)
+    if (-not $secret) { return '저장된 비밀번호를 풀지 못했습니다. [계정 관리] 에서 비밀번호를 다시 저장해 주세요.' }
+    try {
+        if (-not (Set-LoginField $idBox ([string]$Account.LoginId) $false $RealKey)) { return '아이디 칸에 글자가 들어가지 않았습니다.' }
+        if (-not (Set-LoginField $pwBox $secret $true $RealKey)) { return '비밀번호 칸에 글자가 들어가지 않았습니다.' }
+    } finally { $secret = $null }
+    if ($RealKey -and (Enter-KakaoForeground $State.Window)) {
+        $r = $State.PwBox.Rect
+        [NativeKakao]::ClickControl($pwBox, [int](($r.Left + $r.Right) / 2), [int](($r.Top + $r.Bottom) / 2), $false)
+        Start-Sleep -Milliseconds 200
+        # 그 사이에 다른 창이 앞으로 왔으면 진짜 키를 누르지 않습니다.
+        if ([NativeKakao]::GetForegroundWindow() -eq [IntPtr]$State.Window.Handle) { [NativeKakao]::PressPlainKey(0x0D); return '' }
+    }
+    [NativeKakao]::PressKey($pwBox, 0x0D)
+    return ''
+}
+
+# 로그인하면 친구 목록이 먼저 뜹니다. 그대로 두면 채팅방을 찾지 못하므로 채팅 탭으로 옮깁니다.
+# 옮긴 뒤 정말 채팅 목록인지 확인합니다. 확인되지 않으면 보내지 않습니다.
+function Test-ChatListShown {
+    try { return [bool](Get-KakaoLayout (Get-MainKakaoWindow)).IsChatList } catch { return $false }
+}
+function Enter-ChatListTab {
+    $main = Get-MainKakaoWindow $true
+    if ($null -eq $main) { return $false }
+    if (Test-ChatListShown) { return $true }
+    if (Enter-KakaoForeground $main) {
+        [NativeKakao]::PressCtrlKey(0x32)
+        Start-Sleep -Milliseconds 700
+        if (Test-ChatListShown) { return $true }
+    }
+    try { [void](Enter-KakaoTab $script:RoomTypeNormal) } catch { }
+    return (Test-ChatListShown)
+}
+
+# ----- 지켜보기 -----
+function Set-WatchPhase([string]$Phase, [string]$Note, [datetime]$Now) {
+    $script:watch.Phase = $Phase
+    $script:watch.PhaseAt = $Now
+    $script:watch.Note = $Note
+    if ($Note) { Write-RunLog "카카오톡 자동 복구: $Note" }
+}
+
+function Stop-KakaoWatch([string]$Why, [datetime]$Now) {
+    $script:watch.Manual = $false
+    Set-WatchPhase 'halted' "$Why (자동 복구를 멈췄습니다. 직접 로그인하시거나 [계정 관리] 에서 [지금 로그인] 을 눌러 주세요.)" $Now
+}
+
+# 복구를 시작해도 되는지 봅니다. 켜자마자 또 꺼지는 PC 에서 끝없이 되풀이하지 않게 합니다.
+function Enter-WatchRecovery([datetime]$Now) {
+    $w = $script:watch
+    if ($w.Acted) { return $true }
+    $w.History = @(@($w.History) | Where-Object { ($Now - $_).TotalMinutes -lt 60 })
+    if (-not $w.Manual -and @($w.History).Count -ge $script:WatchMaxPerHour) {
+        Stop-KakaoWatch "한 시간에 $($script:WatchMaxPerHour)번 넘게 꺼졌습니다" $Now
+        return $false
+    }
+    $w.History = @(@($w.History) + $Now)
+    $w.Acted = $true
+    $w.LoginTries = 0
+    $w.LaunchTries = 0
+    $w.TabTries = 0
+    return $true
+}
+
+# 몇 초마다 한 번 불립니다. 한 번에 한 걸음만 하고 곧바로 돌아옵니다.
+# 여기서 오래 기다리면 화면이 굳습니다.
+function Invoke-KakaoWatchTick([datetime]$Now = (Get-Date)) {
+    $w = $script:watch
+    if ($script:running) { return }
+    if (-not $w.Manual -and -not (Test-WatchEnabled)) {
+        if ($w.Phase -ne 'idle') { $w.Phase = 'idle'; $w.Note = ''; $w.Acted = $false }
+        $w.Resume = $null
+        return
+    }
+    $st = Get-KakaoState
+    $age = ($Now - $w.PhaseAt).TotalSeconds
+
+    if ($st.State -eq 'ready') {
+        if ($w.Phase -eq 'idle') {
+            if ($w.SeenPid -ne 0 -and $w.SeenPid -ne $st.ProcessId) {
+                Set-WatchPhase 'settling' '카카오톡이 다시 켜졌습니다. 목록이 뜨기를 기다립니다.' $Now
+                return
+            }
+            if ($w.SeenPid -eq 0) { $w.SeenPid = $st.ProcessId; Save-KakaoExePath $st.ProcessId }
+            $w.Manual = $false
+            if ($null -ne $w.Resume) { Resume-KakaoBroadcast $Now }
+            return
+        }
+        if ($w.Phase -ne 'settling') { Set-WatchPhase 'settling' '로그인된 것을 확인했습니다. 목록이 뜨기를 기다립니다.' $Now; return }
+        if ($age -lt 8) { return }
+        if ($w.Acted -and -not (Enter-ChatListTab)) {
+            Write-RunLog '카카오톡 자동 복구: 채팅 탭으로 옮기지 못했습니다. 카카오톡에서 채팅 탭을 한 번 눌러 주세요.'
+        }
+        $w.SeenPid = $st.ProcessId
+        $w.Acted = $false
+        $w.Manual = $false
+        Save-KakaoExePath $st.ProcessId
+        Set-WatchPhase 'idle' '카카오톡이 다시 준비되었습니다.' $Now
+        return
+    }
+    if ($st.State -eq 'locked') {
+        if ($w.Phase -ne 'locked') { Set-WatchPhase 'locked' '카카오톡이 잠금 화면입니다. 잠금은 직접 풀어 주세요.' $Now }
+        return
+    }
+    if ($w.Phase -eq 'halted') { return }
+
+    if ($st.State -eq 'none') {
+        if ($w.Phase -eq 'launching') {
+            if ($age -lt 45) { return }
+        } elseif ($w.Phase -ne 'lost') {
+            # 카카오톡이 스스로 업데이트하느라 잠깐 꺼진 것일 수 있어 조금 기다립니다.
+            Set-WatchPhase 'lost' '카카오톡이 꺼져 있습니다. 잠시 뒤 다시 켭니다.' $Now
+            return
+        } elseif ($age -lt 10) { return }
+        if (-not (Enter-WatchRecovery $Now)) { return }
+        if ($w.LaunchTries -ge 3) { Stop-KakaoWatch '카카오톡을 세 번 켰지만 다시 꺼지거나 켜지지 않았습니다' $Now; return }
+        $w.LaunchTries++
+        if (-not (Start-KakaoTalk)) { Stop-KakaoWatch '카카오톡 실행 파일을 찾지 못했거나 켜지 못했습니다' $Now; return }
+        Set-WatchPhase 'launching' '카카오톡을 켰습니다.' $Now
+        return
+    }
+
+    # 켜져 있던 그 카카오톡이 로그아웃된 것이면 되돌리지 않습니다.
+    if ($w.SeenPid -ne 0 -and $w.SeenPid -eq $st.ProcessId -and -not $w.Manual) {
+        if ($st.State -eq 'login' -and $w.Phase -ne 'loggedout') {
+            Set-WatchPhase 'loggedout' '카카오톡이 로그아웃되었습니다. 직접 하셨거나 다른 PC 에서 로그인한 것일 수 있어 그대로 둡니다.' $Now
+        }
+        return
+    }
+
+    if ($st.State -eq 'other') {
+        if ($w.Phase -eq 'submitted') {
+            if ($age -ge 90) { Stop-KakaoWatch '로그인을 눌렀지만 끝나지 않습니다. 카카오톡에 인증 요청이 떠 있는지 확인해 주세요' $Now }
+        } elseif ($w.Phase -ne 'launching') {
+            Set-WatchPhase 'launching' '카카오톡이 뜨기를 기다립니다.' $Now
+        } elseif ($age -ge 90) { Stop-KakaoWatch '로그인 화면을 알아보지 못했습니다' $Now }
+        return
+    }
+
+    # 여기부터 로그인 화면입니다.
+    if ($w.Phase -eq 'submitted') {
+        if ($age -lt 60) { return }
+        if ($w.LoginTries -ge $script:WatchMaxLogin) {
+            Stop-KakaoWatch '로그인되지 않았습니다. 아이디와 비밀번호가 맞는지, 인증 요청이 떠 있는지 확인해 주세요' $Now
+            return
+        }
+        if ($age -lt 180) { return }
+    } elseif ($w.Phase -ne 'login') {
+        # 카카오톡 자체의 자동 로그인이 켜져 있으면 이 화면은 잠깐만 보이고 지나갑니다.
+        Set-WatchPhase 'login' '로그인 화면이 떴습니다.' $Now
+        return
+    } elseif ($age -lt 8) { return }
+
+    $account = Get-ActiveKakaoAccount
+    if ($null -eq $account) { Stop-KakaoWatch '사용할 계정이 없습니다. [계정 관리] 에서 계정을 등록해 주세요' $Now; return }
+    if (-not (Enter-WatchRecovery $Now)) { return }
+    if ($w.LoginTries -ge $script:WatchMaxLogin) { Stop-KakaoWatch '로그인을 이미 두 번 해 보았습니다' $Now; return }
+    $w.LoginTries++
+    $problem = Submit-KakaoLogin $st $account ($w.LoginTries -gt 1)
+    if ($problem) { Stop-KakaoWatch $problem $Now; return }
+    Set-WatchPhase 'submitted' "'$($account.Name)' 계정으로 로그인을 눌렀습니다. ($($w.LoginTries)/$($script:WatchMaxLogin))" $Now
+}
+
+function Save-KakaoExePath([int]$ProcessId) {
+    try {
+        $path = [string](Get-Process -Id $ProcessId -ErrorAction Stop).Path
+        if ($path -and [string]$script:config.KakaoExePath -ne $path) {
+            Set-ConfigValue 'KakaoExePath' $path
+            Save-Config $script:config
+        }
+    } catch { }
+}
+
+# 예약 시각이 되었는데 아직 복구하는 중이면 기다리게 합니다.
+# 멈춘 뒤(halted)에는 기다리지 않습니다. 예약이 영영 서 있으면 안 됩니다.
+function Test-KakaoRecovering {
+    if (-not (Test-WatchEnabled)) { return $false }
+    if (@('halted', 'locked', 'loggedout') -contains $script:watch.Phase) { return $false }
+    if ($script:watch.Phase -ne 'idle') { return $true }
+    try { return ((Get-KakaoState).State -eq 'none') } catch { return $false }
+}
+
+# 보내는 도중에 카카오톡이 꺼졌는지 봅니다. 자주 불리므로 1초에 한 번만 실제로 확인합니다.
+function Test-KakaoLost([bool]$Force = $false) {
+    if ($script:kakaoLost) { return $true }
+    if (-not (Test-WatchEnabled)) { return $false }
+    $now = Get-Date
+    if (-not $Force -and ($now - $script:kakaoLostCheckAt).TotalMilliseconds -lt 1000) { return $false }
+    $script:kakaoLostCheckAt = $now
+    $ids = @(Get-KakaoProcesses | ForEach-Object { [int]$_.Id })
+    $alive = if ($script:runKakaoPid -gt 0) { $ids -contains $script:runKakaoPid } else { $ids.Count -gt 0 }
+    if ($alive) { return $false }
+    $script:kakaoLost = $true
+    Write-RunLog 'KAKAO_LOST — 보내는 도중 카카오톡이 꺼졌습니다. 발송을 멈춥니다.'
+    return $true
+}
+
+function Reset-KakaoLost {
+    $script:kakaoLost = $false
+    $script:kakaoLostCheckAt = [datetime]::MinValue
+    $script:runTargets = @()
+    $script:runRowsReady = $false
+    $script:sendingRoom = ''
+    $script:doubtRooms = (New-NameMap)
+    $script:watch.Resume = $null
+    $script:runKakaoPid = 0
+    try {
+        $handle = Find-KakaoMainHandle
+        if ($handle -ne [IntPtr]::Zero) { $script:runKakaoPid = [NativeKakao]::GetProcessId($handle) }
+    } catch { }
+}
+
+# 글이나 파일을 넣던 바로 그때 꺼진 방을 적어 둡니다.
+# 갔는지 안 갔는지 알 수 없으므로 자동으로 다시 보내지 않습니다.
+function Watch-SendProgress([string]$Room, [string]$Status) {
+    if ($Status -eq '파일 첨부 중' -or $Status -eq '메시지 전송 중') { $script:sendingRoom = $Room; return }
+    if ($script:sendingRoom -cne $Room -or ($Status -ne '발송 완료' -and $Status -ne '재시도')) { return }
+    $script:sendingRoom = ''
+    if (-not (Test-KakaoLost $true)) { return }
+    $script:doubtRooms[$Room] = $true
+    if ($Status -eq '발송 완료') { $script:unverifiedKeys[$Room] = $true }
+    Write-RunLog "'$Room' 은(는) 보내는 도중 카카오톡이 꺼져 갔는지 알 수 없습니다. 두 번 가지 않도록 자동으로 다시 보내지 않습니다. 직접 확인해 주세요."
+}
+
+# 튕겨서 멈춘 발송이면 이어서 보낼 것을 적어 둡니다. 적었으면 참을 돌려줍니다.
+function Save-KakaoResume([bool]$WasResume) {
+    if ($script:cancelRequested) { return $false }
+    if (-not (Test-KakaoLost $true)) { return $false }
+    if (-not [bool]$script:config.KakaoAutoResume) { return $false }
+    $left = @()
+    foreach ($name in @($script:runTargets)) {
+        if ($script:doubtRooms.ContainsKey($name)) { continue }
+        if ($script:runRowsReady -and $script:progressRows.ContainsKey($name) -and
+            [string]$script:progressRows[$name].Status -eq '발송 완료') { continue }
+        $left += [string]$name
+    }
+    if ($left.Count -eq 0) { return $false }
+    $script:watch.Resume = [pscustomobject]@{
+        Rooms = @($left)
+        Fresh = (-not $script:runRowsReady -and -not $WasResume)
+        Mark = (Get-ContentMark)
+        At = (Get-Date)
+        TabNoted = $false
+    }
+    Write-RunLog "카카오톡이 다시 준비되면 남은 방 $($left.Count)개를 이어서 보냅니다."
+    return $true
+}
+
+# 보낼 내용이 그 사이에 바뀌었는지 보는 표식입니다.
+function Get-ContentMark {
+    return ((Get-MessageFingerprint ([string]$script:config.Message)) + '|' + (@($script:config.Attachments) -join '|') + '|' + [bool]$script:config.DryRun)
+}
+
+function Resume-KakaoBroadcast([datetime]$Now) {
+    $job = $script:watch.Resume
+    # 창이 떠 있는 동안에는 시작하지 않습니다. 사용자가 무언가 고르는 중입니다.
+    if ($null -ne $script:form -and -not $script:form.CanFocus) { return }
+    $why = ''
+    if (($Now - $job.At).TotalMinutes -gt 30) { $why = '멈춘 지 30분이 넘었습니다' }
+    elseif ($job.Mark -cne (Get-ContentMark)) { $why = '그 사이에 보낼 내용이 바뀌었습니다' }
+    elseif (-not [bool]$script:config.DryRun) {
+        $blocked = Get-SendBlockReason $Now
+        if ($blocked) { $why = [string]$blocked }
+    }
+    if ($why) {
+        $script:watch.Resume = $null
+        Write-RunLog "이어서 보내지 않았습니다: $why. 남은 방은 [이어서 발송] 으로 직접 보내실 수 있습니다."
+        return
+    }
+    if (-not (Test-ChatListShown)) {
+        if ($script:watch.TabTries -lt 2) { $script:watch.TabTries++; if (-not (Enter-ChatListTab)) { return } }
+        else {
+            if (-not $job.TabNoted) { $job.TabNoted = $true; Write-RunLog '카카오톡에서 채팅 탭을 눌러 주시면 남은 방을 이어서 보냅니다.' }
+            return
+        }
+    }
+    $script:watch.Resume = $null
+    Write-RunLog "남은 방 $(@($job.Rooms).Count)개를 이어서 보냅니다."
+    Start-ResumedBroadcast $job
+}
+
+# 계정 관리 화면에 보여 줄 말입니다.
+function Get-WatchStateText {
+    $w = $script:watch
+    $lines = @()
+    if (Test-MultiKakaoEnabled) { $lines += '여러 카카오톡 함께 쓰기를 켜 두셔서 자동 복구는 쉬고 있습니다.' }
+    elseif (-not (Test-WatchEnabled)) { $lines += '자동 복구가 꺼져 있습니다.' }
+    else { $lines += '자동 복구가 켜져 있습니다.' }
+    $now = switch ((Get-KakaoState).State) {
+        'ready' { '로그인되어 있습니다' } 'login' { '로그인 화면입니다' } 'locked' { '잠금 화면입니다' }
+        'none' { '꺼져 있습니다' } default { '켜지는 중이거나 알아보지 못한 화면입니다' }
+    }
+    $lines += "지금 카카오톡: $now"
+    if ($w.Note) { $lines += "마지막 알림: $($w.Note)" }
+    return ($lines -join [Environment]::NewLine)
 }
 
 # ---------------------------------------------------------------------------
@@ -6775,7 +7323,7 @@ $script:TourSteps = @(
 $script:config = Import-AppConfig
 
 if ($SelfTest) {
-    $required = @('Rooms', 'KnownRooms', 'RoomTypes', 'RoomListNames', 'Groups', 'QuietEnabled', 'QuietStart', 'QuietEnd', 'HolidayMode', 'HolidayIntervalMultiplier', 'SkipWeekend', 'ExtraHolidays', 'AutoDownloadUpdate', 'SkipSendConfirm', 'RepeatEnabled', 'RepeatMinutes', 'RepeatCount', 'BatchSize', 'BatchRestMinutes', 'Message', 'Attachments', 'ScheduledAt', 'IntervalSeconds', 'DryRun', 'ScanPages', 'TestRoom', 'AttachmentWaitMs', 'OpenTimeoutMs', 'SettleMs', 'PreloadRooms', 'PreloadDone', 'TruncatedRooms', 'HolidayRules', 'SentDays', 'RoomKinds', 'Roster', 'RosterScannedAt', 'ScanExactNames', 'Templates', 'RetryCount', 'CloseAfterSend', 'GroupPhotos', 'PhotoBatchSize', 'AutoCheckUpdate', 'TourDone', 'InstanceMap', 'MultiEnabled', 'KakaoCount', 'SkipUpdateVersion', 'Calibration')
+    $required = @('Rooms', 'KnownRooms', 'RoomTypes', 'RoomListNames', 'Groups', 'QuietEnabled', 'QuietStart', 'QuietEnd', 'HolidayMode', 'HolidayIntervalMultiplier', 'SkipWeekend', 'ExtraHolidays', 'AutoDownloadUpdate', 'SkipSendConfirm', 'RepeatEnabled', 'RepeatMinutes', 'RepeatCount', 'BatchSize', 'BatchRestMinutes', 'Message', 'Attachments', 'ScheduledAt', 'IntervalSeconds', 'DryRun', 'ScanPages', 'TestRoom', 'AttachmentWaitMs', 'OpenTimeoutMs', 'SettleMs', 'PreloadRooms', 'PreloadDone', 'TruncatedRooms', 'HolidayRules', 'SentDays', 'RoomKinds', 'Roster', 'RosterScannedAt', 'ScanExactNames', 'Templates', 'RetryCount', 'CloseAfterSend', 'GroupPhotos', 'PhotoBatchSize', 'AutoCheckUpdate', 'TourDone', 'InstanceMap', 'MultiEnabled', 'KakaoCount', 'SkipUpdateVersion', 'KakaoWatchEnabled', 'KakaoAutoResume', 'KakaoExePath', 'Calibration')
     foreach ($name in $required) {
         if ($null -eq $script:config.PSObject.Properties[$name]) { throw "필수 설정 항목 누락: $name" }
     }
@@ -6784,6 +7332,7 @@ if ($SelfTest) {
     # 이 값이 켜져 있는 PC 에서는 시험 결과가 달라집니다. 실제로 그런 일이 있었습니다.
     # 기준을 꺼짐으로 고정하고, 켠 상태를 보는 시험은 그때그때 직접 켭니다.
     $script:config.MultiEnabled = $false
+    $script:config.KakaoWatchEnabled = $false
     foreach ($name in @('SearchIconOffset')) {
         if ($null -eq $script:config.Calibration.PSObject.Properties[$name]) { throw "필수 보정 항목 누락: $name" }
     }
@@ -8179,7 +8728,7 @@ if ($SelfTest) {
         foreach ($key in @('Page', 'Title', 'Body')) {
             if (-not $step.ContainsKey($key) -or [string]::IsNullOrWhiteSpace([string]$step[$key])) { throw "가이드 투어 항목 누락: $key" }
         }
-        if ($step.Page -notin @('compose', 'rooms', 'run', 'settings', 'log')) { throw "가이드 투어의 화면 이름이 잘못되었습니다: $($step.Page)" }
+        if ($step.Page -notin @('compose', 'rooms', 'run', 'accounts', 'settings', 'log')) { throw "가이드 투어의 화면 이름이 잘못되었습니다: $($step.Page)" }
     }
     # 발송이 끝난 자리에서 뜨는 창은 절대로 창을 붙잡으면 안 됩니다.
     # 그 자리는 예약 타이머 안이라, 붙잡으면 예약 타이머가 그대로 멈춰 섭니다.
@@ -8214,6 +8763,120 @@ if ($SelfTest) {
     if ($probeStart -lt (Get-Date)) { $probeStart = (Get-Date).AddMinutes(10) }
     try { $probeCal.SetDate($probeStart.Date) } catch { throw '지난 예약 시각을 달력이 받지 못했습니다' }
     $probeCal.Dispose()
+
+    # ----- 계정과 자동 복구 -----
+    # 진짜 카카오톡도, 이 PC 에 저장된 계정도 건드리지 않습니다.
+    & {
+        $keepPath = $script:AccountsPath
+        $keepStore = $script:accountStore
+        $keepWatch = $script:watch
+        $script:AccountsPath = Join-Path ([System.IO.Path]::GetTempPath()) ("kakao-accounts-" + [guid]::NewGuid().ToString('N') + '.json')
+        $script:accountStore = $null
+        try {
+            $idA = Set-KakaoAccount '' '가' 'a@example.com' 'Probe-가1!'
+            $idB = Set-KakaoAccount '' '나' 'b@example.com' 'Probe-2'
+            $script:accountStore = $null
+            if (@((Get-AccountStore).Accounts).Count -ne 2) { throw '계정이 저장되지 않았습니다' }
+            if ((Get-ActiveKakaoAccount).Id -ne $idA) { throw '처음 등록한 계정이 사용 중이 아닙니다' }
+            if ((Unprotect-AccountSecret (Get-KakaoAccount $idA).Secret) -cne 'Probe-가1!') { throw '비밀번호를 되돌리지 못했습니다' }
+            if ([System.IO.File]::ReadAllText($script:AccountsPath).Contains('Probe-')) { throw '비밀번호가 그대로 저장되었습니다' }
+            [void](Set-KakaoAccount $idA '가2' 'a@example.com' '')
+            if ((Unprotect-AccountSecret (Get-KakaoAccount $idA).Secret) -cne 'Probe-가1!') { throw '이름만 고쳤는데 비밀번호가 사라졌습니다' }
+            $refused = $false
+            try { [void](Set-KakaoAccount $idA '가' 'c@example.com' '') } catch { $refused = $true }
+            if (-not $refused) { throw '아이디를 바꾸면서 예전 비밀번호를 그대로 썼습니다' }
+
+            # 화면 모양 가리기. 아래 크기는 실제 카카오톡에서 본 값입니다.
+            function New-Kid([string]$Class, [string]$Title, [bool]$Visible, [int]$W, [int]$H, [int]$Top = 0) {
+                return [pscustomobject]@{ ClassName = $Class; Title = $Title; Visible = $Visible; Width = $W; Height = $H; Handle = [IntPtr]::Zero
+                    Rect = [pscustomobject]@{ Left = 0; Top = $Top; Right = $W; Bottom = ($Top + $H) } }
+            }
+            function New-Top([bool]$Visible, [object[]]$Kids) {
+                return [pscustomobject]@{ Title = '카카오톡'; Visible = $Visible; ProcessId = 7; Handle = [IntPtr]::Zero; Children = @($Kids) }
+            }
+            $pins = @(1..4 | ForEach-Object { New-Kid 'Edit' '' $true 28 25 (10 * $_) })
+            $shapes = @(
+                @{ Want = 'none'; Has = $false; Tops = @() },
+                @{ Want = 'other'; Has = $true; Tops = @() },
+                @{ Want = 'ready'; Has = $true; Tops = @(New-Top $true @((New-Kid 'EVA_ChildWindow' 'OnlineMainView_0x1' $true 390 503), (New-Kid 'Edit' '' $false 138 23))) },
+                @{ Want = 'ready'; Has = $true; Tops = @(New-Top $false @((New-Kid 'EVA_ChildWindow' 'OnlineMainView_0x1' $false 390 503))) },
+                @{ Want = 'locked'; Has = $true; Tops = @(New-Top $true (@((New-Kid 'EVA_ChildWindow' 'OnlineMainView_0x1' $false 390 503), (New-Kid 'EVA_ChildWindow_Dblclk' 'LockModeView_0x1' $true 390 600)) + $pins)) },
+                @{ Want = 'login'; Has = $true; Tops = @(New-Top $true @((New-Kid 'Edit' 'pw' $true 240 30 200), (New-Kid 'Edit' 'id' $true 240 30 150))) },
+                @{ Want = 'other'; Has = $true; Tops = @(New-Top $true @((New-Kid 'Edit' 'pw' $true 240 30 200))) }
+            )
+            foreach ($shape in $shapes) {
+                $got = Resolve-KakaoState $shape.Has $shape.Tops
+                if ($got.State -ne $shape.Want) { throw "카카오톡 화면을 $($shape.Want) 로 봐야 하는데 $($got.State) 로 보았습니다" }
+                if ($got.State -eq 'login' -and $got.IdBox.Title -ne 'id') { throw '아이디 칸과 비밀번호 칸을 바꿔 보았습니다' }
+            }
+
+            # 되풀이 제한. 시계를 손으로 돌려 가며 봅니다.
+            $script:fakeWatch = @{ State = 'ready'; Pid = 100; Launch = 0; Login = 0; Tab = 0; Resumed = 0 }
+            function Get-KakaoState { return [pscustomobject]@{ State = $script:fakeWatch.State; ProcessId = $script:fakeWatch.Pid; Window = $null; IdBox = $null; PwBox = $null } }
+            function Start-KakaoTalk { $script:fakeWatch.Launch++; return $true }
+            function Submit-KakaoLogin([object]$State, [object]$Account, [bool]$RealKey) { $script:fakeWatch.Login++; return '' }
+            function Enter-ChatListTab { $script:fakeWatch.Tab++; return $true }
+            function Resume-KakaoBroadcast([datetime]$Now) { $script:fakeWatch.Resumed++; $script:watch.Resume = $null }
+            function Save-KakaoExePath([int]$ProcessId) { }
+            function Test-WatchEnabled { return $true }
+            function Write-RunLog([string]$Text) { }
+            $script:clock = Get-Date
+            function Step([int]$Seconds) { for ($s = 0; $s -lt $Seconds; $s += 3) { $script:clock = $script:clock.AddSeconds(3); Invoke-KakaoWatchTick $script:clock } }
+
+            $script:watch = New-KakaoWatch
+            Step 3
+            # 튕김 -> 켜기 -> 로그인 -> 이어서 보내기
+            $script:watch.Resume = [pscustomobject]@{ Rooms = @('x') }
+            $script:fakeWatch.State = 'none'; $script:fakeWatch.Pid = 0
+            Step 18
+            if ($script:fakeWatch.Launch -ne 1) { throw "꺼진 카카오톡을 한 번 켜야 하는데 $($script:fakeWatch.Launch)번 켰습니다" }
+            $script:fakeWatch.State = 'login'; $script:fakeWatch.Pid = 200
+            Step 30
+            if ($script:fakeWatch.Login -ne 1) { throw "로그인을 한 번 눌러야 하는데 $($script:fakeWatch.Login)번 눌렀습니다" }
+            $script:fakeWatch.State = 'ready'
+            Step 21
+            if ($script:watch.Phase -ne 'idle' -or $script:fakeWatch.Tab -ne 1 -or $script:fakeWatch.Resumed -ne 1) { throw '로그인된 뒤 이어서 보내지 않았습니다' }
+            # 켜져 있던 카카오톡에서 로그아웃한 것은 그대로 둡니다
+            $script:fakeWatch.State = 'login'
+            Step 600
+            if ($script:fakeWatch.Login -ne 1 -or $script:watch.Phase -ne 'loggedout') { throw '직접 로그아웃했는데 다시 로그인하려 했습니다' }
+            # 비밀번호가 틀리면 두 번에서 멈춥니다. 더 하면 계정이 잠깁니다
+            $script:fakeWatch.Pid = 300
+            Step 3600
+            if ($script:fakeWatch.Login -ne 3 -or $script:watch.Phase -ne 'halted') { throw "로그인을 두 번에서 멈춰야 하는데 $($script:fakeWatch.Login - 1)번 했습니다" }
+            # 켜자마자 꺼지는 PC 에서도 세 번에서 멈춥니다
+            $script:watch = New-KakaoWatch
+            $script:fakeWatch.State = 'none'; $script:fakeWatch.Launch = 0
+            Step 3600
+            if ($script:fakeWatch.Launch -ne 3 -or $script:watch.Phase -ne 'halted') { throw "켜기를 세 번에서 멈춰야 하는데 $($script:fakeWatch.Launch)번 켰습니다" }
+
+            # 튕긴 순간의 방은 빼고 이어서 보냅니다
+            $script:watch = New-KakaoWatch
+            $script:cancelRequested = $false
+            $script:progressRows = (New-NameMap)
+            $script:progressOrder = New-Object System.Collections.Generic.List[string]
+            Reset-DeliveryState
+            Reset-KakaoLost
+            $script:runTargets = @('끝난 방', '보내던 방', '남은 방')
+            $script:runRowsReady = $true
+            function Get-KakaoProcesses { return @([pscustomobject]@{ Id = 55 }) }
+            $script:runKakaoPid = 55
+            Set-SendProgress '끝난 방' '메시지 전송 중' ''
+            Set-SendProgress '끝난 방' '발송 완료' ''
+            Set-SendProgress '보내던 방' '메시지 전송 중' ''
+            function Get-KakaoProcesses { return @() }
+            Set-SendProgress '보내던 방' '재시도' ''
+            if (-not (Save-KakaoResume $false)) { throw '튕겨서 멈춘 발송을 적어 두지 않았습니다' }
+            if ((@($script:watch.Resume.Rooms) -join ',') -ne '남은 방') { throw "이어서 보낼 방이 틀렸습니다: $(@($script:watch.Resume.Rooms) -join ',')" }
+            Write-Output '  자동 복구 OK — 켜기·로그인 제한, 로그아웃 존중, 중복 방지'
+        } finally {
+            if (Test-Path -LiteralPath $script:AccountsPath) { Remove-Item -LiteralPath $script:AccountsPath -Force }
+            $script:AccountsPath = $keepPath
+            $script:accountStore = $keepStore
+            $script:watch = $keepWatch
+            Reset-KakaoLost
+        }
+    }
 
     [void](Get-KakaoProcesses)
     Write-Output 'SELFTEST_OK'
@@ -9332,6 +9995,7 @@ $script:NavPages = @(
     @{ Key = 'compose';  Text = '1. 보낼 내용';   Title = '보낼 내용';   Group = 'main' },
     @{ Key = 'rooms';    Text = '2. 받을 채팅방'; Title = '받을 채팅방'; Group = 'main' },
     @{ Key = 'run';      Text = '3. 보내기';      Title = '보내기';      Group = 'main' },
+    @{ Key = 'accounts'; Text = '계정 관리';      Title = '계정 관리';   Group = 'bottom' },
     @{ Key = 'settings'; Text = '설정';           Title = '설정';        Group = 'bottom' },
     @{ Key = 'log';      Text = '실행 기록';      Title = '실행 기록';   Group = 'bottom' }
 )
@@ -9517,6 +10181,7 @@ function New-Page([string]$Key) {
 function Show-AppPage([string]$Key) {
     if (-not $script:pages.ContainsKey($Key)) { return }
     $script:activePage = $Key
+    if ($Key -eq 'accounts') { try { Update-WatchLabel } catch { } }
     if ($Key -eq 'settings') { try { Update-PerfLabel } catch { }; try { Update-MultiState } catch { } }
     foreach ($entry in $script:pages.GetEnumerator()) { $entry.Value.Visible = ($entry.Key -eq $Key) }
     foreach ($page in $script:NavPages) { if ($page.Key -eq $Key) { $script:lblPageTitle.Text = $page.Title } }
@@ -9788,7 +10453,7 @@ $btnOpenApp    = New-AppButton $cardFolders '프로그램 폴더 열기' 194 62 
 $btnOpenLogs   = New-AppButton $cardFolders '로그 폴더 열기' 374 62 150 40
 $btnResetConf  = New-AppButton $cardFolders '처음 상태로 되돌리기' 534 62 200 40 'danger'
 [void](New-CardLabel $cardFolders "설정 파일 위치: $ConfigPath" 24 114 736 22 $FontSmall $Theme.Muted)
-[void](New-CardLabel $cardFolders '카카오 계정, 비밀번호, 인증 정보는 저장하지 않습니다. 설정은 이 PC 안에만 보관됩니다.' 24 136 736 22 $FontSmall $Theme.Muted)
+[void](New-CardLabel $cardFolders '[계정 관리] 에 적은 비밀번호는 암호화해 이 PC 안에만 보관합니다. 적지 않으면 저장하는 것이 없습니다.' 24 136 736 22 $FontSmall $Theme.Muted)
 
 # ===========================================================================
 
@@ -10020,6 +10685,59 @@ $cardPerf = New-Card $pageSettings 28 1890 784 176 '프로그램 상태' '느려
 $script:lblPerf = New-CardLabel $cardPerf '' 24 72 736 54 $FontBase $Theme.Sub
 $btnPerfRefresh = New-AppButton $cardPerf '지금 다시 보기' 24 132 168 36
 $btnGcNow = New-AppButton $cardPerf '메모리 정리' 200 132 140 36 'ghost'
+# ===========================================================================
+# 계정 관리
+# ===========================================================================
+$pageAccounts = New-Page 'accounts'
+$cardAccounts = New-Card $pageAccounts 28 12 784 372 '카카오톡 계정' '카카오톡이 튕겼을 때 로그인할 계정입니다. 여러 개를 등록해 두고 하나를 골라 씁니다.'
+$script:lstAccounts = New-Object System.Windows.Forms.ListView
+$script:lstAccounts.View = 'Details'
+$script:lstAccounts.FullRowSelect = $true
+$script:lstAccounts.MultiSelect = $false
+$script:lstAccounts.HideSelection = $false
+$script:lstAccounts.BorderStyle = 'FixedSingle'
+$script:lstAccounts.Font = $FontBase
+$script:lstAccounts.Location = (New-UiPoint 24 80)
+$script:lstAccounts.Size = (New-UiSize 370 204)
+[void]$script:lstAccounts.Columns.Add('이름', (S 110))
+[void]$script:lstAccounts.Columns.Add('아이디', (S 170))
+[void]$script:lstAccounts.Columns.Add('상태', (S 80))
+$cardAccounts.Controls.Add($script:lstAccounts)
+$btnAccountUse = New-AppButton $cardAccounts '이 계정 사용' 24 296 180 40 'strong'
+$btnAccountDelete = New-AppButton $cardAccounts '계정 삭제' 214 296 180 40 'danger'
+
+[void](New-CardLabel $cardAccounts '이름 (예: 홍길동)' 418 80 340 22 $FontSmall $Theme.Muted)
+$script:txtAccountName = New-AppTextBox $cardAccounts 418 104 342 36
+[void](New-CardLabel $cardAccounts '카카오계정 아이디 (이메일 또는 전화번호)' 418 148 340 22 $FontSmall $Theme.Muted)
+$script:txtAccountLogin = New-AppTextBox $cardAccounts 418 172 342 36
+$script:lblAccountPw = New-CardLabel $cardAccounts '비밀번호' 418 216 340 22 $FontSmall $Theme.Muted
+$script:txtAccountPw = New-AppTextBox $cardAccounts 418 240 342 36
+$script:txtAccountPw.UseSystemPasswordChar = $true
+$btnAccountSave = New-AppButton $cardAccounts '계정 저장' 418 296 200 40 'primary'
+$btnAccountNew = New-AppButton $cardAccounts '새로 적기' 628 296 132 40 'ghost'
+[void](New-CardLabel $cardAccounts '비밀번호는 암호화해서 이 PC 에만 저장합니다. 다른 PC 나 다른 윈도우 계정에서는 풀리지 않습니다.' 24 342 736 22 $FontSmall $Theme.Muted)
+
+$cardWatch = New-Card $pageAccounts 28 396 784 236 '튕겼을 때 자동 복구' '카카오톡이 꺼지면 다시 켜고 로그인합니다. 직접 끄셔도 다시 켜지니, 끄시려면 먼저 체크를 풀어 주세요.'
+$script:chkWatch = New-Object System.Windows.Forms.CheckBox
+$script:chkWatch.Text = '카카오톡이 꺼지면 다시 켜고, 사용 중인 계정으로 로그인합니다'
+$script:chkWatch.Checked = [bool]$script:config.KakaoWatchEnabled
+$script:chkWatch.Location = (New-UiPoint 24 76)
+$script:chkWatch.Size = (New-UiSize 560 26)
+$script:chkWatch.BackColor = $Theme.Card
+$script:chkWatch.Font = $FontBase
+$cardWatch.Controls.Add($script:chkWatch)
+$script:chkAutoResume = New-Object System.Windows.Forms.CheckBox
+$script:chkAutoResume.Text = '로그인되면 튕겨서 멈춘 발송을 이어서 보냅니다'
+$script:chkAutoResume.Checked = [bool]$script:config.KakaoAutoResume
+$script:chkAutoResume.Location = (New-UiPoint 24 106)
+$script:chkAutoResume.Size = (New-UiSize 560 26)
+$script:chkAutoResume.BackColor = $Theme.Card
+$script:chkAutoResume.Font = $FontBase
+$cardWatch.Controls.Add($script:chkAutoResume)
+$btnLoginNow = New-AppButton $cardWatch '지금 로그인' 604 76 156 38 'strong'
+$btnWatchState = New-AppButton $cardWatch '상태 보기' 604 122 156 38
+$script:lblWatchState = New-CardLabel $cardWatch '' 24 166 736 62 $FontSmall $Theme.Sub
+
 $pageLog = New-Page 'log'
 $cardLog = New-Card $pageLog 28 12 784 636 '실행 기록' '날짜별 파일로도 저장됩니다.'
 $frameLog = New-FieldFrame $cardLog 24 78 736 470
@@ -11575,6 +12293,7 @@ $script:pauseRequested = $false
 function Test-RunInterrupted {
     [System.Windows.Forms.Application]::DoEvents()
     if ($script:cancelRequested) { return $true }
+    if (Test-KakaoLost) { return $true }
     while ($script:pauseRequested -and -not $script:cancelRequested) {
         Set-StatusPill '일시정지 중 — [계속]을 누르면 이어서 진행합니다' 'wait'
         Start-Sleep -Milliseconds 200
@@ -11851,6 +12570,7 @@ function Start-BroadcastAsync([string[]]$Targets = $null, [bool]$Resume = $false
     $btnCancelArm.Enabled = $false
     $script:cancelRequested = $false
     $script:pauseRequested = $false
+    Reset-KakaoLost
     # 보내는 동안에는 컴퓨터가 잠들지 않게 붙잡아 둡니다.
     # 아래 finally 에서 반드시 풀어 줍니다. 풀지 않으면 계속 안 잡니다.
     try { [NativeKakao]::KeepAwake($true) } catch { }
@@ -11895,6 +12615,14 @@ function Start-BroadcastAsync([string[]]$Targets = $null, [bool]$Resume = $false
         Update-RunButtons
         Update-ResumeButtons
     }
+    # 카카오톡이 튕겨서 멈춘 것이면 남은 방을 적어 둡니다. 다시 켜지면 이어서 보냅니다.
+    # 곧 이어서 보낼 것이므로 결과 창을 띄우지 않습니다. 창이 떠 있으면 이어서 보내지 못합니다.
+    $resumeSaved = $false
+    try { $resumeSaved = [bool](Save-KakaoResume $Resume) } catch { Write-RunLog "이어서 보낼 방을 적어 두지 못했습니다: $($_.Exception.Message)" }
+    if ($resumeSaved) {
+        $wasUnattended = $true
+        Set-StatusPill '카카오톡이 꺼져 멈춤 — 다시 켜서 이어 보냅니다' 'wait'
+    }
     # 반복 예약을 먼저 걸어 둡니다. 창 때문에 반복이 늦어지면 안 됩니다.
     #
     # 성공했을 때만 다시 걸면, 밤새 돌리다 한 번만 실패해도 예약이 그대로 꺼집니다.
@@ -11916,6 +12644,29 @@ function Start-BroadcastAsync([string[]]$Targets = $null, [bool]$Resume = $false
     }
     try { $script:form.Activate() } catch { }
 }
+# 튕겨서 멈췄던 발송을 이어서 보냅니다.
+# 이것은 새 회차가 아니라 앞 회차의 나머지입니다.
+# 그래서 걸려 있던 다음 예약과 반복 횟수를 그대로 돌려놓습니다.
+function Start-ResumedBroadcast([object]$Job) {
+    $keepArmed = [bool]$script:armed
+    $keepAt = $script:dtSchedule.Value
+    $keepDone = [int]$script:repeatDone
+    Start-BroadcastAsync @($Job.Rooms) (-not [bool]$Job.Fresh) $true
+    $script:repeatDone = $keepDone
+    $script:armed = $keepArmed
+    if ($keepArmed) {
+        if ([bool]$script:config.RepeatEnabled) {
+            $gap = [Math]::Max(1, [int]$script:config.RepeatMinutes)
+            while ($keepAt -le (Get-Date)) { $keepAt = $keepAt.AddMinutes($gap) }
+        }
+        $script:dtSchedule.Value = $keepAt
+    }
+    $script:overlapNoted = $false
+    $btnArm.Enabled = -not $keepArmed
+    $btnCancelArm.Enabled = $keepArmed
+    Update-RunButtons
+}
+
 # 잠시 뒤 저절로 닫히는 알림창입니다.
 # 보통 알림창은 누를 때까지 그대로 서 있습니다.
 # 자리를 비운 사이에 그 창이 떠 있으면 다음 예약 발송이 계속 밀립니다.
@@ -12531,11 +13282,13 @@ $btnResetConf.Add_Click({
            '  - 받을 채팅방 목록과 그룹' + "`r`n" +
            '  - 보낼 문구와 첨부 파일' + "`r`n" +
            '  - 예약, 반복, 발송 간격 등 모든 설정' + "`r`n" +
+           '  - 등록한 카카오톡 계정과 비밀번호' + "`r`n" +
            '  - 지난 실행 기록 (logs 폴더의 기록 파일)' + "`r`n`r`n" +
            '지운 것은 되돌릴 수 없습니다. 계속할까요?'
     if ([System.Windows.Forms.MessageBox]::Show($msg, '처음 상태로 되돌리기', 'YesNo', 'Warning') -ne 'Yes') { return }
     $script:config = New-DefaultConfig
     Save-Config $script:config
+    if (Test-Path -LiteralPath $script:AccountsPath) { Remove-Item -LiteralPath $script:AccountsPath -Force -ErrorAction SilentlyContinue }
     $removed = 0
     foreach ($file in @(Get-ChildItem -LiteralPath $LogDir -Filter '*.log' -File -ErrorAction SilentlyContinue)) {
         try { Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop; $removed++ } catch { }
@@ -12673,6 +13426,133 @@ function Show-GuideTour([string]$CaptureDir = '') {
     Show-AppPage 'compose'
 }
 
+# ----- 계정 관리 -----
+$script:editingAccountId = ''
+
+function Update-AccountList {
+    $store = Get-AccountStore
+    $script:lstAccounts.BeginUpdate()
+    $script:lstAccounts.Items.Clear()
+    foreach ($one in @($store.Accounts)) {
+        $item = New-Object System.Windows.Forms.ListViewItem([string]$one.Name)
+        [void]$item.SubItems.Add([string]$one.LoginId)
+        [void]$item.SubItems.Add($(if ($one.Id -eq $store.ActiveId) { '사용 중' } else { '' }))
+        $item.Tag = [string]$one.Id
+        if ($one.Id -eq $store.ActiveId) { $item.ForeColor = $Theme.Success }
+        if ($one.Id -eq $script:editingAccountId) { $item.Selected = $true }
+        [void]$script:lstAccounts.Items.Add($item)
+    }
+    $script:lstAccounts.EndUpdate()
+}
+
+function Set-AccountForm([object]$Account) {
+    $script:editingAccountId = if ($null -ne $Account) { [string]$Account.Id } else { '' }
+    $script:txtAccountName.Text = if ($null -ne $Account) { [string]$Account.Name } else { '' }
+    $script:txtAccountLogin.Text = if ($null -ne $Account) { [string]$Account.LoginId } else { '' }
+    $script:txtAccountPw.Text = ''
+    $script:lblAccountPw.Text = if ($null -ne $Account) { '비밀번호 (저장되어 있습니다. 바꿀 때만 적으세요)' } else { '비밀번호' }
+}
+
+function Get-PickedAccountId {
+    if ($script:lstAccounts.SelectedItems.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show('목록에서 계정을 먼저 골라 주세요.', '계정 관리') | Out-Null
+        return ''
+    }
+    return [string]$script:lstAccounts.SelectedItems[0].Tag
+}
+
+function Update-WatchLabel { try { $script:lblWatchState.Text = Get-WatchStateText } catch { } }
+
+# 멈춰 있던 자동 복구를 처음부터 다시 하게 합니다. 이어서 보낼 것은 그대로 둡니다.
+function Reset-KakaoWatch {
+    $keep = $script:watch
+    $script:watch = New-KakaoWatch
+    $script:watch.SeenPid = $keep.SeenPid
+    $script:watch.History = @($keep.History)
+    $script:watch.Resume = $keep.Resume
+}
+
+$script:lstAccounts.Add_SelectedIndexChanged({
+    if ($script:lstAccounts.SelectedItems.Count -eq 0) { return }
+    Set-AccountForm (Get-KakaoAccount ([string]$script:lstAccounts.SelectedItems[0].Tag))
+})
+$btnAccountNew.Add_Click({ $script:lstAccounts.SelectedItems.Clear(); Set-AccountForm $null })
+$btnAccountSave.Add_Click({
+    try {
+        $id = Set-KakaoAccount $script:editingAccountId $script:txtAccountName.Text $script:txtAccountLogin.Text $script:txtAccountPw.Text
+        Set-AccountForm (Get-KakaoAccount $id)
+        Update-AccountList
+        Reset-KakaoWatch
+        Write-RunLog '카카오톡 계정을 저장했습니다.'
+        Set-StatusPill '계정 저장됨' 'done'
+    } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '계정 저장') | Out-Null }
+    Update-WatchLabel
+})
+$btnAccountUse.Add_Click({
+    $id = Get-PickedAccountId
+    if (-not $id) { return }
+    try {
+        (Get-AccountStore).ActiveId = $id
+        Save-AccountStore
+        Update-AccountList
+        Reset-KakaoWatch
+        Write-RunLog "자동 로그인에 쓸 계정을 바꿨습니다: $((Get-KakaoAccount $id).Name)"
+    } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '계정 관리') | Out-Null }
+})
+$btnAccountDelete.Add_Click({
+    $id = Get-PickedAccountId
+    if (-not $id) { return }
+    $name = [string](Get-KakaoAccount $id).Name
+    if ([System.Windows.Forms.MessageBox]::Show("'$name' 계정을 이 프로그램에서 지울까요?`r`n`r`n카카오계정 자체는 그대로 있습니다.", '계정 삭제', 'YesNo', 'Question') -ne 'Yes') { return }
+    try { Remove-KakaoAccount $id; Set-AccountForm $null; Update-AccountList; Write-RunLog '카카오톡 계정을 지웠습니다.' }
+    catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '계정 삭제') | Out-Null }
+})
+$script:chkWatch.Add_CheckedChanged({
+    Set-ConfigValue 'KakaoWatchEnabled' ([bool]$script:chkWatch.Checked)
+    Reset-KakaoWatch
+    Request-AutoSave
+    Update-WatchLabel
+})
+$script:chkAutoResume.Add_CheckedChanged({
+    Set-ConfigValue 'KakaoAutoResume' ([bool]$script:chkAutoResume.Checked)
+    Request-AutoSave
+})
+$btnWatchState.Add_Click({ Update-WatchLabel })
+$btnLoginNow.Add_Click({
+    if (Test-MultiKakaoEnabled) {
+        [System.Windows.Forms.MessageBox]::Show('여러 카카오톡 함께 쓰기를 켜 두셨을 때는 쓸 수 없습니다.', '지금 로그인') | Out-Null
+        return
+    }
+    if ($null -eq (Get-ActiveKakaoAccount)) {
+        [System.Windows.Forms.MessageBox]::Show('먼저 계정을 저장해 주세요.', '지금 로그인') | Out-Null
+        return
+    }
+    $now = (Get-KakaoState).State
+    if ($now -eq 'ready' -or $now -eq 'locked') {
+        [System.Windows.Forms.MessageBox]::Show("이미 로그인되어 있습니다.`r`n`r`n다른 계정을 쓰시려면 카카오톡에서 로그아웃한 뒤 눌러 주세요.", '지금 로그인') | Out-Null
+        return
+    }
+    Reset-KakaoWatch
+    $script:watch.SeenPid = 0
+    $script:watch.Manual = $true
+    Write-RunLog '[지금 로그인] 을 눌렀습니다.'
+    Update-WatchLabel
+})
+
+$watchTimer = New-Object System.Windows.Forms.Timer
+$watchTimer.Interval = 3000
+$watchTimer.Add_Tick({
+    # 이 일이 끝나기 전에 또 불리지 않게 합니다. 안에서 발송이 돌 수도 있습니다.
+    $watchTimer.Stop()
+    try {
+        $before = [string]$script:watch.Note
+        Invoke-KakaoWatchTick
+        if ($before -ne [string]$script:watch.Note) { Update-WatchLabel }
+    } catch { Write-RunLog "카카오톡 자동 복구 오류: $($_.Exception.Message)" }
+    finally { $watchTimer.Start() }
+})
+Update-AccountList
+
 # ----- 타이머 -----
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 1000
@@ -12725,6 +13605,13 @@ $timer.Add_Tick({
                 Set-StatusPill '발송 시각 미룸' 'wait'
                 Write-RunLog "예약 미룸: $blocked → $($next.ToString('yyyy-MM-dd HH:mm')) 로 변경"
             }
+            return
+        }
+        # 카카오톡을 다시 켜는 중이면 끝날 때까지 기다립니다. 지금 시작하면 전부 실패합니다.
+        if (Test-KakaoRecovering) {
+            $script:lblCountdown.Text = '카카오톡을 다시 켜는 중입니다. 준비되면 바로 보냅니다.'
+            $script:lblCountdown.ForeColor = $Theme.Warning
+            Set-StatusPill '카카오톡 복구 중' 'wait'
             return
         }
         $script:lblCountdown.Text = '예약 시각이 되어 실행합니다.'
@@ -13100,7 +13987,7 @@ if ($UiSmokeTest) {
         '이름 확인·보정', '지금 미리 열기', '첨부 시험', '업데이트', '지금 받기',
         '폴더 열기', '삭제', '제거', '비우기', '다시 보내기', '이어서 발송',
         '가이드', '사용 가이드', '?', '메모리 정리', '설정 저장',
-        '지우기', '되돌리기', '초기화'
+        '지우기', '되돌리기', '초기화', '지금 로그인'
     )
     function Test-SkipButton([string]$Text) {
         $t = ([string]$Text).Trim()
@@ -13156,7 +14043,7 @@ public class ProbeDialogKiller {
     [ProbeDialogKiller]::Start($script:form.Handle)
     $clickFails = @()
     $clicked = 0
-    foreach ($pageKey in @('compose', 'rooms', 'run', 'settings', 'log')) {
+    foreach ($pageKey in @('compose', 'rooms', 'run', 'accounts', 'settings', 'log')) {
         Show-AppPage $pageKey
         [System.Windows.Forms.Application]::DoEvents()
         $all = @(Get-AllButtons $script:pages[$pageKey])
@@ -13245,6 +14132,8 @@ public class ProbeDialogKiller {
 }
 
 $script:form.Add_Shown({
+    # 카카오톡이 꺼져 있으면 시작 화면이 떠 있는 동안에도 켜고 로그인합니다.
+    $watchTimer.Start()
     # 시작 화면에서 순서대로 점검합니다. 문제가 있으면 다음 화면으로 넘어가지 않습니다.
     for ($attempt = 0; $attempt -lt 6; $attempt++) {
         $result = Show-SplashScreen

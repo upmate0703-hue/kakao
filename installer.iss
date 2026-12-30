@@ -65,5 +65,6 @@ Filename: "{app}\{#AppExe}"; Description: "지금 실행하기"; WorkingDir: "{a
 Type: filesandordirs; Name: "{app}\logs"
 Type: filesandordirs; Name: "{app}\backup"
 Type: files; Name: "{app}\config.json"
+Type: files; Name: "{app}\accounts.json"
 Type: files; Name: "{app}\progress.json"
 Type: dirifempty; Name: "{app}"
