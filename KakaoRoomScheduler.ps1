@@ -31,7 +31,6 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-Add-Type -AssemblyName Microsoft.VisualBasic
 
 if (-not ('NativeKakao' -as [type])) {
 Add-Type @"
@@ -396,6 +395,10 @@ public static class NativeKakao {
 
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] static extern int GetWindowLong(IntPtr hWnd, int index);
     // 비밀번호 칸(ES_PASSWORD)인지 봅니다.
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("psapi.dll")] static extern bool EmptyWorkingSet(IntPtr process);
+    // 이 프로그램이 쥐고만 있고 쓰지 않는 메모리를 윈도우에 돌려줍니다.
+    public static void TrimSelf() { EmptyWorkingSet(GetCurrentProcess()); }
     public static bool IsPasswordBox(IntPtr hWnd) { return (GetWindowLong(hWnd, -16) & 0x20) != 0; }
     public static int TextLength(IntPtr hWnd) { return (int)SendMessage(hWnd, WM_GETTEXTLENGTH, IntPtr.Zero, IntPtr.Zero); }
 
@@ -452,6 +455,66 @@ public static class NativeKakao {
 
 # 화면 픽셀을 빠르게 훑습니다. GetPixel 은 한 점마다 오버헤드가 커서
 # 사양이 낮은 PC에서 눈에 띄게 느려집니다. LockBits 로 한 번에 읽습니다.
+# 알림창이 카카오톡 창이나 시작 화면 뒤에 깔리면, 프로그램이 멈춘 것처럼 보입니다.
+# 발송 중에는 카카오톡 창이 계속 앞으로 나오므로 보통 알림창은 금방 가려집니다.
+# 그래서 이 프로그램의 알림창은 모두 '항상 위' 로 띄웁니다.
+if (-not ('FrontMessageBox' -as [type])) {
+Add-Type -ReferencedAssemblies 'System.Windows.Forms' -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+public static class FrontWindow {
+    delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumThreadWindows(uint threadId, EnumProc proc, IntPtr lParam);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int index);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int w, int h, uint flags);
+    static readonly List<IntPtr> lowered = new List<IntPtr>();
+
+    static bool Usable(Form f) {
+        return f != null && f.IsHandleCreated && f.Visible && f.WindowState != FormWindowState.Minimized && IsWindowEnabled(f.Handle);
+    }
+    // 알림창을 붙일 창입니다. 가장 나중에 연 창을 씁니다.
+    public static Form Owner() {
+        if (Usable(Form.ActiveForm)) { return Form.ActiveForm; }
+        for (int i = Application.OpenForms.Count - 1; i >= 0; i--) {
+            if (Usable(Application.OpenForms[i])) { return Application.OpenForms[i]; }
+        }
+        return null;
+    }
+    // 보내는 동안에는 '항상 위' 를 잠시 풉니다. 카카오톡을 가리면 엉뚱한 곳을 누를 수 있습니다.
+    public static void Lower() {
+        lowered.Clear();
+        EnumThreadWindows(GetCurrentThreadId(), delegate(IntPtr h, IntPtr l) {
+            if (IsWindowVisible(h) && (GetWindowLong(h, -20) & 0x8) != 0) { lowered.Add(h); }
+            return true;
+        }, IntPtr.Zero);
+        foreach (IntPtr h in lowered) { SetWindowPos(h, new IntPtr(-2), 0, 0, 0, 0, 0x13); }
+    }
+    public static void Raise() {
+        foreach (IntPtr h in lowered) { if (IsWindow(h)) { SetWindowPos(h, new IntPtr(-1), 0, 0, 0, 0, 0x13); } }
+        lowered.Clear();
+    }
+}
+
+public static class FrontMessageBox {
+    // MB_TOPMOST | MB_SETFOREGROUND
+    const MessageBoxOptions Front = (MessageBoxOptions)0x50000;
+    public static DialogResult Show(string text) { return Show(text, "", MessageBoxButtons.OK, MessageBoxIcon.None); }
+    public static DialogResult Show(string text, string title) { return Show(text, title, MessageBoxButtons.OK, MessageBoxIcon.None); }
+    public static DialogResult Show(string text, string title, MessageBoxButtons buttons) { return Show(text, title, buttons, MessageBoxIcon.None); }
+    public static DialogResult Show(string text, string title, MessageBoxButtons buttons, MessageBoxIcon icon) {
+        return MessageBox.Show(FrontWindow.Owner(), text, title, buttons, icon, MessageBoxDefaultButton.Button1, Front);
+    }
+}
+"@
+}
+
 if (-not ('FastImage' -as [type])) {
 Add-Type -ReferencedAssemblies 'System.Drawing' -TypeDefinition @"
 using System;
@@ -715,6 +778,22 @@ $script:RoomTypePersonal = '개인채팅'
 $script:RoomTypeGroup = '그룹채팅'
 $script:RoomTypeUnknown = '미분류'
 
+# 프로그램을 켰을 때 예약 시각 칸에 넣는 값입니다. 켠 시점부터 30분 뒤입니다.
+function Get-StartScheduleTime([datetime]$Now = (Get-Date)) {
+    return $Now.Date.AddHours($Now.Hour).AddMinutes($Now.Minute + 30)
+}
+
+# 발송이 끝난 뒤 다음 예약을 어떻게 할지 정합니다.
+#   stop   : 사람이 [중지] 로 끝냈습니다. 반복도 멈춥니다.
+#   keep   : 걸어 둔 예약이 아직 남아 있는데 [즉시발송] 을 했습니다. 그 예약을 그대로 둡니다.
+#   repeat : 반복이 켜져 있으면 From 부터 간격을 셉니다.
+#            예약이 돌린 회차는 예정 시각부터, 손으로 보낸 것은 보내기 시작한 때부터 셉니다.
+function Resolve-NextAfterRun([bool]$Cancelled, [bool]$Unattended, [bool]$WasArmed, [datetime]$ScheduleAt, [datetime]$StartedAt, [datetime]$Now) {
+    if ($Cancelled) { return [pscustomobject]@{ Action = 'stop'; From = $Now } }
+    if (-not $Unattended -and $WasArmed -and $ScheduleAt -gt $Now) { return [pscustomobject]@{ Action = 'keep'; From = $ScheduleAt } }
+    return [pscustomobject]@{ Action = 'repeat'; From = $(if ($Unattended) { $ScheduleAt } else { $StartedAt }) }
+}
+
 function New-DefaultConfig {
     [pscustomobject]@{
         Rooms = @()
@@ -731,14 +810,14 @@ function New-DefaultConfig {
         ExtraHolidays = @()
         AutoDownloadUpdate = $true
         SkipSendConfirm = $false
-        RepeatEnabled = $false
+        RepeatEnabled = $true
         RepeatMinutes = 30
         RepeatCount = 0
         BatchSize = 0
         BatchRestMinutes = 30
         Message = ''
         Attachments = @()
-        ScheduledAt = (Get-Date).Date.AddDays(1).ToString('yyyy-MM-dd HH:mm:ss')
+        ScheduledAt = (Get-StartScheduleTime).ToString('yyyy-MM-dd HH:mm:ss')
         IntervalSeconds = 8
         DryRun = $false
         ScanPages = 30
@@ -989,7 +1068,7 @@ function Import-AppConfig {
     }
     try { return (Repair-Config (Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json)) }
     catch {
-        [System.Windows.Forms.MessageBox]::Show("config.json을 읽을 수 없어 기본값으로 시작합니다.`r`n$($_.Exception.Message)", '설정 오류') | Out-Null
+        [FrontMessageBox]::Show("config.json을 읽을 수 없어 기본값으로 시작합니다.`r`n$($_.Exception.Message)", '설정 오류') | Out-Null
         return (New-DefaultConfig)
     }
 }
@@ -6383,7 +6462,7 @@ function Invoke-Broadcast([string[]]$Targets = $null, [bool]$Resume = $false) {
                 Write-RunLog '예약 발송이라 묻지 않고 문제 있는 파일만 빼고 진행합니다.'
             } else {
                 $ask += "`r`n`r`n[예] 문제 있는 파일만 빼고 보냅니다." + "`r`n" + "[아니오] 시작하지 않습니다."
-                if ([System.Windows.Forms.MessageBox]::Show($ask, '첨부 파일 확인', 'YesNo', 'Warning') -ne 'Yes') {
+                if ([FrontMessageBox]::Show($ask, '첨부 파일 확인', 'YesNo', 'Warning') -ne 'Yes') {
                     throw '첨부 파일에 문제가 있어 시작하지 않았습니다.'
                 }
             }
@@ -6425,6 +6504,10 @@ function Invoke-Broadcast([string[]]$Targets = $null, [bool]$Resume = $false) {
     # 목록에서 찾아야 할 방이 있을 때만 카카오톡 메인 창이 필요합니다.
     $mainWindow = $null
     $ready = $null
+    # 친구 탭이나 더보기 탭이 열려 있으면 방을 찾지 못합니다. 채팅 탭으로 옮겨 둡니다.
+    if ($notOpen.Count -gt 0) {
+        try { if ((Get-KakaoLayout (Get-MainKakaoWindow $true)).ViewName -match '^(ContactListView|MoreView)') { [void](Enter-ChatListTab) } } catch { }
+    }
     try { $ready = Test-KakaoReady $true $false } catch { $ready = $null }
     if ($null -ne $ready -and $ready.Ok) {
         $mainWindow = $ready.Layout.Main
@@ -6615,6 +6698,8 @@ function New-KakaoWatch {
         Acted = $false
         # [지금 로그인] 을 눌렀는지. 자동 복구를 꺼 두었어도 한 번은 합니다.
         Manual = $false
+        # 보낼 차례인데 로그인되어 있지 않은지. 그때는 로그아웃된 것도 다시 로그인합니다.
+        ForSend = $false
         History = @()
         Note = ''
         Resume = $null
@@ -6629,6 +6714,8 @@ $script:runTargets = @()
 $script:runRowsReady = $false
 $script:sendingRoom = ''
 $script:doubtRooms = (New-NameMap)
+# 예약 시각에 기다린다는 말을 기록에 한 번만 남기려고 씁니다.
+$script:waitNoted = $false
 
 function Protect-AccountSecret([string]$Plain) {
     if (-not $Plain) { return '' }
@@ -6724,29 +6811,53 @@ function Test-WatchEnabled {
 #   none(꺼짐) / other(켜지는 중이거나 모르는 화면) / login(로그인 화면) / locked(잠금) / ready(로그인됨)
 # 규칙만 따로 떼어 두어야 카카오톡 없이도 시험할 수 있습니다.
 #
-# 로그인된 창에는 OnlineMainView 라는 자식 창이 있습니다. 로그인 화면에는 없고,
-# 대신 넓은 입력칸(Edit)이 위아래로 두 개 보입니다. 잠금 화면의 입력칸은 아주 작고 네 개입니다.
+# 로그인된 창에는 OnlineMainView 라는 자식 창이 있습니다.
+# 그런데 카카오톡은 로그인하기 전에도 이 창을 숨긴 채로 미리 만들어 둡니다.
+# 숨은 창만 보고 로그인됐다고 여기면 로그인 화면에 대고 발송하게 됩니다. 실제로 그랬습니다.
+# 그래서 눈에 보이는 창을 먼저 믿고, 숨은 창은 보이는 다른 창이 없을 때만 믿습니다.
+#
+# 로그인 화면에는 넓은 입력칸(Edit)이 위아래로 두 개 있습니다.
+# 비밀번호 칸은 누르기 전까지 숨어 있으므로 보이는지는 따지지 않습니다.
+# 잠금 화면의 입력칸은 아주 작고 네 개입니다.
 function Resolve-KakaoState([bool]$HasProcess, [object[]]$Tops) {
-    $result = [pscustomobject]@{ State = 'none'; ProcessId = 0; Window = $null; IdBox = $null; PwBox = $null }
+    $result = [pscustomobject]@{ State = 'none'; ProcessId = 0; Window = $null; IdBox = $null; PwBox = $null; Hidden = $false }
     if (-not $HasProcess) { return $result }
     $result.State = 'other'
     $login = $null
+    $tray = @()
+    # 로그인 화면이나 시작 화면이 떠 있는 카카오톡의 실행 번호
+    $busy = @{}
     foreach ($top in @($Tops)) {
         if ($null -eq $top) { continue }
         if ($top.Title -ne '카카오톡' -and $top.Title -ne 'KakaoTalk') { continue }
         $kids = @($top.Children)
         $online = @($kids | Where-Object { $_.Title -like 'OnlineMainView*' })
-        $lock = @($kids | Where-Object { $_.Title -like 'LockModeView*' -and $_.Visible -and $_.Width -ge 100 })
-        if ($online.Count -gt 0 -and (-not $top.Visible -or $online[0].Visible -or $lock.Count -gt 0)) {
-            $result.State = if ($lock.Count -gt 0) { 'locked' } else { 'ready' }
-            $result.Window = $top
-            $result.ProcessId = [int]$top.ProcessId
-            return $result
+        if ($online.Count -gt 0) {
+            if (-not $top.Visible) { $tray += $top; continue }
+            $lock = @($kids | Where-Object { $_.Title -like 'LockModeView*' -and $_.Visible -and $_.Width -ge 100 })
+            if ($online[0].Visible -or $lock.Count -gt 0) {
+                $result.State = if ($lock.Count -gt 0) { 'locked' } else { 'ready' }
+                $result.Window = $top
+                $result.ProcessId = [int]$top.ProcessId
+                return $result
+            }
+            continue
         }
         if (-not $top.Visible) { continue }
-        $edits = @($kids | Where-Object { $_.ClassName -eq 'Edit' -and $_.Visible -and $_.Width -ge 100 -and $_.Height -ge 10 } |
+        $edits = @($kids | Where-Object { $_.ClassName -eq 'Edit' -and $_.Width -ge 100 -and $_.Height -ge 10 } |
             Sort-Object -Property @{ Expression = { $_.Rect.Top } })
-        if ($edits.Count -eq 2 -and $edits[1].Rect.Top -gt $edits[0].Rect.Top) { $login = @($top, $edits[0], $edits[1]) }
+        if ($edits.Count -eq 2 -and $edits[1].Rect.Top -gt $edits[0].Rect.Top -and ($edits[0].Visible -or $edits[1].Visible)) {
+            $login = @($top, $edits[0], $edits[1])
+            $busy[[int]$top.ProcessId] = $true
+        } elseif ($top.Width -ge 300 -and $top.Height -ge 400) { $busy[[int]$top.ProcessId] = $true }
+    }
+    foreach ($top in $tray) {
+        if ($busy.ContainsKey([int]$top.ProcessId)) { continue }
+        $result.State = 'ready'
+        $result.Window = $top
+        $result.ProcessId = [int]$top.ProcessId
+        $result.Hidden = $true
+        return $result
     }
     if ($null -ne $login) {
         $result.State = 'login'
@@ -6766,7 +6877,8 @@ function Get-KakaoState {
             if ($window.Title -ne '카카오톡' -and $window.Title -ne 'KakaoTalk') { continue }
             $tops += [pscustomobject]@{
                 Handle = $window.Handle; ProcessId = $window.ProcessId; Title = $window.Title
-                Visible = $window.Visible; Children = @([NativeKakao]::GetChildWindows($window.Handle))
+                Visible = $window.Visible; Width = $window.Width; Height = $window.Height
+                Children = @([NativeKakao]::GetChildWindows($window.Handle))
             }
         }
     }
@@ -6818,16 +6930,32 @@ function Set-LoginField([IntPtr]$Handle, [string]$Text, [bool]$Secret, [bool]$Ty
 function Submit-KakaoLogin([object]$State, [object]$Account, [bool]$RealKey) {
     $idBox = [IntPtr]$State.IdBox.Handle
     $pwBox = [IntPtr]$State.PwBox.Handle
-    # 위 칸이 비밀번호 칸이면 우리가 아는 화면이 아닙니다. 아이디를 엉뚱한 곳에 넣지 않습니다.
-    if ([NativeKakao]::IsPasswordBox($idBox)) { return '로그인 화면 모양이 달라 아이디 칸을 알아보지 못했습니다.' }
+    # 위 칸이 아이디, 아래 칸이 비밀번호가 아니면 우리가 아는 화면이 아닙니다. 엉뚱한 곳에 넣지 않습니다.
+    if ([NativeKakao]::IsPasswordBox($idBox) -or -not [NativeKakao]::IsPasswordBox($pwBox)) { return '로그인 화면 모양이 달라 아이디 칸과 비밀번호 칸을 알아보지 못했습니다.' }
     $secret = Unprotect-AccountSecret ([string]$Account.Secret)
     if (-not $secret) { return '저장된 비밀번호를 풀지 못했습니다. [계정 관리] 에서 비밀번호를 다시 저장해 주세요.' }
     try {
-        if (-not (Set-LoginField $idBox ([string]$Account.LoginId) $false $RealKey)) { return '아이디 칸에 글자가 들어가지 않았습니다.' }
+        # 카카오톡은 지난번 아이디를 적어 둡니다. 등록한 계정과 같으면 그대로 두고, 다르면 바꿉니다.
+        $written = ([string][NativeKakao]::GetControlText($idBox)).Trim()
+        if ($written -and $written -ieq ([string]$Account.LoginId).Trim()) {
+            Write-RunLog '카카오톡 자동 복구: 아이디가 이미 맞게 적혀 있어 비밀번호만 넣습니다.'
+        } else {
+            if ($written) { Write-RunLog '카카오톡 자동 복구: 적혀 있는 아이디가 등록한 계정과 달라 바꿔 넣습니다.' }
+            if (-not (Set-LoginField $idBox ([string]$Account.LoginId) $false $RealKey)) { return '아이디 칸에 글자가 들어가지 않았습니다.' }
+        }
+        # 비밀번호 칸은 눌러야 나타납니다. 나타나지 않아도 글자는 넣어 봅니다.
+        $r = $State.PwBox.Rect
+        if (-not [NativeKakao]::GetWindow($pwBox).Visible) {
+            [NativeKakao]::ClickControl([IntPtr]$State.Window.Handle, [int](($r.Left + $r.Right) / 2), [int](($r.Top + $r.Bottom) / 2), $false)
+            $until = (Get-Date).AddMilliseconds(1500)
+            while (-not [NativeKakao]::GetWindow($pwBox).Visible -and (Get-Date) -lt $until) {
+                [System.Windows.Forms.Application]::DoEvents()
+                Start-Sleep -Milliseconds 50
+            }
+        }
         if (-not (Set-LoginField $pwBox $secret $true $RealKey)) { return '비밀번호 칸에 글자가 들어가지 않았습니다.' }
     } finally { $secret = $null }
     if ($RealKey -and (Enter-KakaoForeground $State.Window)) {
-        $r = $State.PwBox.Rect
         [NativeKakao]::ClickControl($pwBox, [int](($r.Left + $r.Right) / 2), [int](($r.Top + $r.Bottom) / 2), $false)
         Start-Sleep -Milliseconds 200
         # 그 사이에 다른 창이 앞으로 왔으면 진짜 키를 누르지 않습니다.
@@ -6865,6 +6993,7 @@ function Set-WatchPhase([string]$Phase, [string]$Note, [datetime]$Now) {
 
 function Stop-KakaoWatch([string]$Why, [datetime]$Now) {
     $script:watch.Manual = $false
+    $script:watch.ForSend = $false
     Set-WatchPhase 'halted' "$Why (자동 복구를 멈췄습니다. 직접 로그인하시거나 [계정 관리] 에서 [지금 로그인] 을 눌러 주세요.)" $Now
 }
 
@@ -6904,19 +7033,23 @@ function Invoke-KakaoWatchTick([datetime]$Now = (Get-Date)) {
                 Set-WatchPhase 'settling' '카카오톡이 다시 켜졌습니다. 목록이 뜨기를 기다립니다.' $Now
                 return
             }
+            # 방금 켜진 카카오톡은 로그인 화면이 뜨기 전에 숨은 창부터 보입니다. 조금 더 지켜봅니다.
+            if ($w.SeenPid -eq 0 -and $st.Hidden) { Set-WatchPhase 'settling' '카카오톡이 로그인되어 있는지 확인합니다.' $Now; return }
             if ($w.SeenPid -eq 0) { $w.SeenPid = $st.ProcessId; Save-KakaoExePath $st.ProcessId }
             $w.Manual = $false
+            $w.ForSend = $false
             if ($null -ne $w.Resume) { Resume-KakaoBroadcast $Now }
             return
         }
-        if ($w.Phase -ne 'settling') { Set-WatchPhase 'settling' '로그인된 것을 확인했습니다. 목록이 뜨기를 기다립니다.' $Now; return }
-        if ($age -lt 8) { return }
+        if ($w.Phase -ne 'settling') { Set-WatchPhase 'settling' $(if ($st.Hidden) { '카카오톡 창이 아직 숨어 있습니다. 로그인 화면이 뜨는지 지켜봅니다.' } else { '로그인된 것을 확인했습니다. 목록이 뜨기를 기다립니다.' }) $Now; return }
+        if ($age -lt $(if ($st.Hidden) { 20 } else { 8 })) { return }
         if ($w.Acted -and -not (Enter-ChatListTab)) {
             Write-RunLog '카카오톡 자동 복구: 채팅 탭으로 옮기지 못했습니다. 카카오톡에서 채팅 탭을 한 번 눌러 주세요.'
         }
         $w.SeenPid = $st.ProcessId
         $w.Acted = $false
         $w.Manual = $false
+        $w.ForSend = $false
         Save-KakaoExePath $st.ProcessId
         Set-WatchPhase 'idle' '카카오톡이 다시 준비되었습니다.' $Now
         return
@@ -6944,9 +7077,9 @@ function Invoke-KakaoWatchTick([datetime]$Now = (Get-Date)) {
     }
 
     # 켜져 있던 그 카카오톡이 로그아웃된 것이면 되돌리지 않습니다.
-    if ($w.SeenPid -ne 0 -and $w.SeenPid -eq $st.ProcessId -and -not $w.Manual) {
+    if ($w.SeenPid -ne 0 -and $w.SeenPid -eq $st.ProcessId -and -not $w.Manual -and -not $w.ForSend) {
         if ($st.State -eq 'login' -and $w.Phase -ne 'loggedout') {
-            Set-WatchPhase 'loggedout' '카카오톡이 로그아웃되었습니다. 직접 하셨거나 다른 PC 에서 로그인한 것일 수 있어 그대로 둡니다.' $Now
+            Set-WatchPhase 'loggedout' '카카오톡이 로그아웃되었습니다. 직접 하셨거나 다른 PC 에서 로그인한 것일 수 있어 그대로 둡니다. 예약 시각이 되면 로그인합니다.' $Now
         }
         return
     }
@@ -6994,13 +7127,55 @@ function Save-KakaoExePath([int]$ProcessId) {
     } catch { }
 }
 
-# 예약 시각이 되었는데 아직 복구하는 중이면 기다리게 합니다.
-# 멈춘 뒤(halted)에는 기다리지 않습니다. 예약이 영영 서 있으면 안 됩니다.
-function Test-KakaoRecovering {
-    if (-not (Test-WatchEnabled)) { return $false }
-    if (@('halted', 'locked', 'loggedout') -contains $script:watch.Phase) { return $false }
-    if ($script:watch.Phase -ne 'idle') { return $true }
-    try { return ((Get-KakaoState).State -eq 'none') } catch { return $false }
+# 보내기 직전에 카카오톡이 보낼 수 있는 상태인지 보고 어떻게 할지 정합니다.
+#   go      : 보냅니다
+#   recover : 자동 복구가 다시 켜거나 로그인하는 중입니다. 끝나면 보냅니다
+#   wait    : 자동으로는 못 합니다(잠금·복구 꺼짐·복구 실패). 직접 풀어 주시기를 기다립니다
+#   skip    : 너무 오래 기다렸습니다. 이번 회차는 건너뜁니다
+# 모르는 화면(other)은 막지 않습니다. 카카오톡 모양이 바뀌었을 때 발송이 통째로 멎으면 안 됩니다.
+function Resolve-SendGate([string]$State, [bool]$WatchOn, [string]$Phase, [double]$LateMinutes, [double]$LimitMinutes) {
+    $recovering = $WatchOn -and (@('lost', 'launching', 'login', 'submitted', 'settling') -contains $Phase)
+    if (@('none', 'login', 'locked') -notcontains $State -and -not $recovering) { return 'go' }
+    if ($LateMinutes -ge $LimitMinutes) { return 'skip' }
+    if ($State -eq 'locked' -or -not $WatchOn -or $Phase -eq 'halted') { return 'wait' }
+    return 'recover'
+}
+
+function Get-KakaoStateSafe {
+    # 여러 카카오톡을 함께 쓸 때는 창 하나로 가릴 수 없어 따지지 않습니다.
+    try { if (Test-MultiKakaoEnabled) { return 'ready' }; return [string](Get-KakaoState).State } catch { return 'ready' }
+}
+
+function Get-KakaoBlockText([string]$State) {
+    switch ($State) {
+        'none' { return '카카오톡이 꺼져 있습니다' }
+        'login' { return '카카오톡이 로그인되어 있지 않습니다' }
+        'locked' { return '카카오톡이 잠겨 있습니다' }
+    }
+    return '카카오톡이 아직 준비되지 않았습니다'
+}
+
+# 손으로 보낼 때 부릅니다. 보낼 수 있으면 참입니다.
+# 자동 복구가 켜져 있으면 보낼 방을 적어 두고, 로그인되는 대로 저절로 보냅니다.
+function Confirm-KakaoForSend([string[]]$Targets, [bool]$Resume) {
+    $state = Get-KakaoStateSafe
+    $gate = Resolve-SendGate $state (Test-WatchEnabled) ([string]$script:watch.Phase) 0 30
+    if ($gate -eq 'go') { return $true }
+    $what = Get-KakaoBlockText $state
+    if ($gate -eq 'recover' -and $null -ne (Get-ActiveKakaoAccount)) {
+        $rooms = @(@(if ($null -ne $Targets -and @($Targets).Count -gt 0) { $Targets } else { $script:config.Rooms }) | ForEach-Object { [string]$_ })
+        $script:watch.Resume = [pscustomobject]@{
+            Rooms = $rooms; Fresh = (-not $Resume); Mark = (Get-ContentMark); At = (Get-Date); TabNoted = $false; ByHand = $true
+        }
+        $script:watch.TabTries = 0
+        $script:watch.ForSend = $true
+        Write-RunLog "$what. 로그인되면 방 $($rooms.Count)개를 바로 보냅니다."
+        Set-StatusPill '카카오톡 준비되면 보냅니다' 'wait'
+        return $false
+    }
+    Write-RunLog "$what. 보내지 않았습니다."
+    [FrontMessageBox]::Show("$what.`r`n`r`n카카오톡에 로그인한 뒤 다시 눌러 주세요.", '아직 보낼 수 없습니다', 'OK', 'Warning') | Out-Null
+    return $false
 }
 
 # 보내는 도중에 카카오톡이 꺼졌는지 봅니다. 자주 불리므로 1초에 한 번만 실제로 확인합니다.
@@ -7012,9 +7187,14 @@ function Test-KakaoLost([bool]$Force = $false) {
     $script:kakaoLostCheckAt = $now
     $ids = @(Get-KakaoProcesses | ForEach-Object { [int]$_.Id })
     $alive = if ($script:runKakaoPid -gt 0) { $ids -contains $script:runKakaoPid } else { $ids.Count -gt 0 }
-    if ($alive) { return $false }
+    if ($alive) {
+        # 켜져 있어도 로그인 화면으로 떨어졌으면 보낼 수 없습니다.
+        $dropped = $false
+        try { $dropped = ((Get-KakaoState).State -eq 'login') } catch { }
+        if (-not $dropped) { return $false }
+    }
     $script:kakaoLost = $true
-    Write-RunLog 'KAKAO_LOST — 보내는 도중 카카오톡이 꺼졌습니다. 발송을 멈춥니다.'
+    Write-RunLog $(if ($alive) { 'KAKAO_LOST — 보내는 도중 카카오톡이 로그아웃되었습니다. 발송을 멈춥니다.' } else { 'KAKAO_LOST — 보내는 도중 카카오톡이 꺼졌습니다. 발송을 멈춥니다.' })
     return $true
 }
 
@@ -7064,7 +7244,9 @@ function Save-KakaoResume([bool]$WasResume) {
         Mark = (Get-ContentMark)
         At = (Get-Date)
         TabNoted = $false
+        ByHand = $false
     }
+    $script:watch.ForSend = $true
     Write-RunLog "카카오톡이 다시 준비되면 남은 방 $($left.Count)개를 이어서 보냅니다."
     return $true
 }
@@ -8764,6 +8946,29 @@ if ($SelfTest) {
     try { $probeCal.SetDate($probeStart.Date) } catch { throw '지난 예약 시각을 달력이 받지 못했습니다' }
     $probeCal.Dispose()
 
+    # ----- 켤 때의 예약 시각 · 반복 기본값 · 끝난 뒤의 다음 예약 -----
+    if ((Get-StartScheduleTime ([datetime]'2026-12-31 23:45:33')) -ne [datetime]'2027-01-01 00:15:00') { throw '예약 시각이 켠 시점부터 30분 뒤가 아닙니다' }
+    if (-not [bool](New-DefaultConfig).RepeatEnabled) { throw '반복 발송이 기본으로 켜져 있지 않습니다' }
+    $probeAt = [datetime]'2026-12-30 14:27:07'
+    $probeEnd = $probeAt.AddSeconds(9)
+    $probeOld = [datetime]'2026-12-30 00:00:00'
+    # 손으로 보낸 것은 옛 예약 시각이 아니라 보낸 때부터 셉니다. (0시부터 세면 3분 뒤에 또 나갔습니다)
+    $probeNext = Resolve-NextAfterRun $false $false $false $probeOld $probeAt $probeEnd
+    if ($probeNext.Action -ne 'repeat' -or $probeNext.From -ne $probeAt) { throw '즉시발송 뒤 반복을 보낸 때부터 세지 않습니다' }
+    $probeNext = Resolve-NextAfterRun $false $true $true $probeOld $probeAt $probeEnd
+    if ($probeNext.Action -ne 'repeat' -or $probeNext.From -ne $probeOld) { throw '예약 회차의 반복을 예정 시각부터 세지 않습니다' }
+    $probeNext = Resolve-NextAfterRun $false $false $true $probeAt.AddHours(3) $probeAt $probeEnd
+    if ($probeNext.Action -ne 'keep' -or $probeNext.From -ne $probeAt.AddHours(3)) { throw '즉시발송이 걸어 둔 예약을 지웠습니다' }
+    if ((Resolve-NextAfterRun $true $true $true $probeOld $probeAt $probeEnd).Action -ne 'stop') { throw '[중지] 를 눌렀는데 반복이 다시 걸립니다' }
+
+    # 알림창은 모두 맨 앞에 뜨는 것을 써야 합니다. 보통 알림창은 카카오톡 뒤에 깔립니다.
+    if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
+        $source = [System.IO.File]::ReadAllText($PSCommandPath, [System.Text.Encoding]::UTF8)
+        foreach ($plain in @(('Forms.Message' + 'Box]::Show('), ('Interaction]::Input' + 'Box('))) {
+            if ($source.Contains($plain)) { throw "맨 앞에 뜨지 않는 알림창이 있습니다: $plain" }
+        }
+    }
+
     # ----- 계정과 자동 복구 -----
     # 진짜 카카오톡도, 이 PC 에 저장된 계정도 건드리지 않습니다.
     & {
@@ -8792,7 +8997,7 @@ if ($SelfTest) {
                     Rect = [pscustomobject]@{ Left = 0; Top = $Top; Right = $W; Bottom = ($Top + $H) } }
             }
             function New-Top([bool]$Visible, [object[]]$Kids) {
-                return [pscustomobject]@{ Title = '카카오톡'; Visible = $Visible; ProcessId = 7; Handle = [IntPtr]::Zero; Children = @($Kids) }
+                return [pscustomobject]@{ Title = '카카오톡'; Visible = $Visible; ProcessId = 7; Handle = [IntPtr]::Zero; Width = 390; Height = 640; Children = @($Kids) }
             }
             $pins = @(1..4 | ForEach-Object { New-Kid 'Edit' '' $true 28 25 (10 * $_) })
             $shapes = @(
@@ -8802,7 +9007,12 @@ if ($SelfTest) {
                 @{ Want = 'ready'; Has = $true; Tops = @(New-Top $false @((New-Kid 'EVA_ChildWindow' 'OnlineMainView_0x1' $false 390 503))) },
                 @{ Want = 'locked'; Has = $true; Tops = @(New-Top $true (@((New-Kid 'EVA_ChildWindow' 'OnlineMainView_0x1' $false 390 503), (New-Kid 'EVA_ChildWindow_Dblclk' 'LockModeView_0x1' $true 390 600)) + $pins)) },
                 @{ Want = 'login'; Has = $true; Tops = @(New-Top $true @((New-Kid 'Edit' 'pw' $true 240 30 200), (New-Kid 'Edit' 'id' $true 240 30 150))) },
-                @{ Want = 'other'; Has = $true; Tops = @(New-Top $true @((New-Kid 'Edit' 'pw' $true 240 30 200))) }
+                @{ Want = 'other'; Has = $true; Tops = @(New-Top $true @((New-Kid 'Edit' 'pw' $true 240 30 200))) },
+                # 실제 로그인 화면. 비밀번호 칸은 숨어 있고, 메인 창이 숨은 채로 미리 떠 있습니다.
+                @{ Want = 'login'; Has = $true; Tops = @((New-Top $true @((New-Kid 'Edit' 'id' $true 200 21 234), (New-Kid 'Edit' 'pw' $false 218 22 270))),
+                    (New-Top $false @((New-Kid 'EVA_ChildWindow' 'OnlineMainView_0x1' $false 390 509), (New-Kid 'Edit' '' $false 0 0)))) },
+                # 로그인 화면이 그려지기 전의 빈 시작 화면
+                @{ Want = 'other'; Has = $true; Tops = @((New-Top $false @((New-Kid 'EVA_ChildWindow' 'OnlineMainView_0x1' $false 390 509))), (New-Top $true @())) }
             )
             foreach ($shape in $shapes) {
                 $got = Resolve-KakaoState $shape.Has $shape.Tops
@@ -8811,8 +9021,8 @@ if ($SelfTest) {
             }
 
             # 되풀이 제한. 시계를 손으로 돌려 가며 봅니다.
-            $script:fakeWatch = @{ State = 'ready'; Pid = 100; Launch = 0; Login = 0; Tab = 0; Resumed = 0 }
-            function Get-KakaoState { return [pscustomobject]@{ State = $script:fakeWatch.State; ProcessId = $script:fakeWatch.Pid; Window = $null; IdBox = $null; PwBox = $null } }
+            $script:fakeWatch = @{ State = 'ready'; Pid = 100; Launch = 0; Login = 0; Tab = 0; Resumed = 0; Hidden = $false }
+            function Get-KakaoState { return [pscustomobject]@{ State = $script:fakeWatch.State; ProcessId = $script:fakeWatch.Pid; Window = $null; IdBox = $null; PwBox = $null; Hidden = $script:fakeWatch.Hidden } }
             function Start-KakaoTalk { $script:fakeWatch.Launch++; return $true }
             function Submit-KakaoLogin([object]$State, [object]$Account, [bool]$RealKey) { $script:fakeWatch.Login++; return '' }
             function Enter-ChatListTab { $script:fakeWatch.Tab++; return $true }
@@ -8840,15 +9050,42 @@ if ($SelfTest) {
             $script:fakeWatch.State = 'login'
             Step 600
             if ($script:fakeWatch.Login -ne 1 -or $script:watch.Phase -ne 'loggedout') { throw '직접 로그아웃했는데 다시 로그인하려 했습니다' }
+            # 하지만 보낼 차례가 되면 로그인합니다
+            $script:watch.ForSend = $true
+            Step 30
+            if ($script:fakeWatch.Login -ne 2) { throw '보낼 차례인데 로그인하지 않았습니다' }
+            $script:fakeWatch.State = 'ready'
+            Step 21
+            if ($script:watch.Phase -ne 'idle' -or $script:watch.ForSend) { throw '보내려고 로그인한 뒤 준비 상태로 돌아오지 않았습니다' }
+            $script:fakeWatch.State = 'login'
             # 비밀번호가 틀리면 두 번에서 멈춥니다. 더 하면 계정이 잠깁니다
             $script:fakeWatch.Pid = 300
             Step 3600
-            if ($script:fakeWatch.Login -ne 3 -or $script:watch.Phase -ne 'halted') { throw "로그인을 두 번에서 멈춰야 하는데 $($script:fakeWatch.Login - 1)번 했습니다" }
+            if ($script:fakeWatch.Login -ne 4 -or $script:watch.Phase -ne 'halted') { throw "로그인을 두 번에서 멈춰야 하는데 $($script:fakeWatch.Login - 2)번 했습니다" }
             # 켜자마자 꺼지는 PC 에서도 세 번에서 멈춥니다
             $script:watch = New-KakaoWatch
             $script:fakeWatch.State = 'none'; $script:fakeWatch.Launch = 0
             Step 3600
             if ($script:fakeWatch.Launch -ne 3 -or $script:watch.Phase -ne 'halted') { throw "켜기를 세 번에서 멈춰야 하는데 $($script:fakeWatch.Launch)번 켰습니다" }
+
+            # 켜진 직후 숨은 창만 보일 때 로그인됐다고 서둘러 믿지 않습니다
+            $script:watch = New-KakaoWatch
+            $script:fakeWatch.State = 'ready'; $script:fakeWatch.Hidden = $true; $script:fakeWatch.Pid = 400; $script:fakeWatch.Login = 0
+            Step 12
+            if ($script:watch.Phase -ne 'settling') { throw '숨은 창만 보고 로그인됐다고 여겼습니다' }
+            $script:fakeWatch.State = 'login'; $script:fakeWatch.Hidden = $false
+            Step 15
+            if ($script:fakeWatch.Login -ne 1) { throw '뒤늦게 뜬 로그인 화면에서 로그인하지 않았습니다' }
+
+            # 보내기 직전의 상태 확인
+            foreach ($case in @(
+                @('ready', $true, 'idle', 0, 'go'), @('ready', $false, 'idle', 99, 'go'), @('other', $true, 'idle', 0, 'go'),
+                @('ready', $true, 'settling', 0, 'recover'), @('login', $true, 'loggedout', 0, 'recover'), @('none', $true, 'idle', 0, 'recover'),
+                @('login', $true, 'halted', 0, 'wait'), @('login', $false, 'idle', 0, 'wait'), @('locked', $true, 'locked', 0, 'wait'),
+                @('login', $true, 'halted', 30, 'skip'), @('none', $true, 'launching', 31, 'skip'))) {
+                $gate = Resolve-SendGate $case[0] $case[1] $case[2] $case[3] 30
+                if ($gate -ne $case[4]) { throw "보내기 직전 확인이 틀렸습니다: $($case -join ' / ') 인데 $gate" }
+            }
 
             # 튕긴 순간의 방은 빼고 이어서 보냅니다
             $script:watch = New-KakaoWatch
@@ -8867,6 +9104,13 @@ if ($SelfTest) {
             function Get-KakaoProcesses { return @() }
             Set-SendProgress '보내던 방' '재시도' ''
             if (-not (Save-KakaoResume $false)) { throw '튕겨서 멈춘 발송을 적어 두지 않았습니다' }
+            if (-not $script:watch.ForSend) { throw '남은 방이 있는데 로그인을 부탁해 두지 않았습니다' }
+            # 켜져 있어도 로그인 화면으로 떨어졌으면 멈춥니다
+            function Get-KakaoProcesses { return @([pscustomobject]@{ Id = 55 }) }
+            $script:runKakaoPid = 55; $script:kakaoLost = $false; $script:fakeWatch.State = 'ready'
+            if (Test-KakaoLost $true) { throw '멀쩡한데 꺼졌다고 보았습니다' }
+            $script:fakeWatch.State = 'login'
+            if (-not (Test-KakaoLost $true)) { throw '보내는 도중 로그아웃된 것을 알아채지 못했습니다' }
             if ((@($script:watch.Resume.Rooms) -join ',') -ne '남은 방') { throw "이어서 보낼 방이 틀렸습니다: $(@($script:watch.Resume.Rooms) -join ',')" }
             Write-Output '  자동 복구 OK — 켜기·로그인 제한, 로그아웃 존중, 중복 방지'
         } finally {
@@ -8992,11 +9236,11 @@ function Enter-SingleInstance {
     try { $existing = [NativeKakao]::FindWindowByTitlePrefix('카카오 발송기', $PID) } catch { }
     if ($existing -ne [IntPtr]::Zero) {
         [void][NativeKakao]::ForceForeground($existing)
-        [System.Windows.Forms.MessageBox]::Show(
+        [FrontMessageBox]::Show(
             "카카오 발송기가 이미 실행 중입니다.`r`n`r`n실행 중인 창을 앞으로 가져왔습니다.`r`n`r`n두 개를 동시에 켜면 설정이 서로 덮어써지고, 같은 카카오톡을 동시에 조작해 잘못 발송될 수 있어 막았습니다.",
             '이미 실행 중입니다', 'OK', 'Information') | Out-Null
     } else {
-        [System.Windows.Forms.MessageBox]::Show(
+        [FrontMessageBox]::Show(
             "카카오 발송기가 이미 실행 중입니다.`r`n`r`n작업 표시줄에서 기존 창을 찾아 주세요.`r`n창이 보이지 않으면 작업 관리자에서 powershell 을 종료한 뒤 다시 실행해 주세요.",
             '이미 실행 중입니다', 'OK', 'Warning') | Out-Null
     }
@@ -9176,6 +9420,53 @@ function New-AppTextBox([object]$Parent, [int]$X, [int]$Y, [int]$W, [int]$H, [bo
     }
     $frame.Controls.Add($box)
     return $box
+}
+
+# 우리가 만든 창도 알림창처럼 맨 앞에 띄웁니다.
+function Show-FrontDialog([System.Windows.Forms.Form]$Dialog) {
+    $Dialog.TopMost = $true
+    $Dialog.Add_Shown({ $this.Activate() })
+    $frontOwner = [FrontWindow]::Owner()
+    if ($null -ne $frontOwner) { return $Dialog.ShowDialog($frontOwner) }
+    $Dialog.StartPosition = 'CenterScreen'
+    return $Dialog.ShowDialog()
+}
+
+# 글자 한 줄을 받는 창입니다. 취소하거나 닫으면 빈 글자를 돌려줍니다.
+function Show-FrontInput([string]$Prompt, [string]$Title, [string]$Default = '') {
+    $dialog = New-Object System.Windows.Forms.Form
+    try { if ($null -ne $script:appIcon) { $dialog.Icon = $script:appIcon } } catch { }
+    $dialog.Text = $Title
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.MinimizeBox = $false
+    $dialog.MaximizeBox = $false
+    $dialog.BackColor = $Theme.Bg
+    $dialog.Font = $FontBase
+    # 카카오톡을 고를 때처럼 여러 줄이 올 수 있어 줄 수만큼 늘립니다.
+    $textHeight = 30 + 22 * @($Prompt -split "`n").Count
+    $dialog.ClientSize = (New-UiSize 460 ($textHeight + 116))
+    $lab = New-CardLabel $dialog $Prompt 20 16 420 $textHeight $FontBase $Theme.Ink
+    $lab.BackColor = $Theme.Bg
+    $box = New-Object System.Windows.Forms.TextBox
+    $box.Location = (New-UiPoint 20 ($textHeight + 20))
+    $box.Size = (New-UiSize 420 28)
+    $box.Font = $FontBase
+    $box.Text = $Default
+    $dialog.Controls.Add($box)
+    $btnOk = New-AppButton $dialog '확인' 252 ($textHeight + 64) 90 38 'primary'
+    $btnNo = New-AppButton $dialog '취소' 350 ($textHeight + 64) 90 38
+    $btnOk.DialogResult = 'OK'
+    $btnNo.DialogResult = 'Cancel'
+    $dialog.AcceptButton = $btnOk
+    $dialog.CancelButton = $btnNo
+    $dialog.ActiveControl = $box
+    $box.SelectAll()
+    $answer = Show-FrontDialog $dialog
+    $text = [string]$box.Text
+    $dialog.Dispose()
+    if ($answer -ne 'OK') { return '' }
+    return $text
 }
 
 function New-AppButton([object]$Parent, [string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H, [string]$Kind = 'default') {
@@ -10361,9 +10652,8 @@ $script:dtSchedule.ShowUpDown = $true
 $script:dtSchedule.Location = (New-UiPoint 24 166)
 $script:dtSchedule.Size = (New-UiSize 222 30)
 $script:dtSchedule.Font = $FontBase
-try { $script:dtSchedule.Value = [datetime]::ParseExact([string]$script:config.ScheduledAt, 'yyyy-MM-dd HH:mm:ss', $null) }
-catch { $script:dtSchedule.Value = (Get-Date).Date.AddDays(1) }
-if ($script:dtSchedule.Value -lt $script:dtSchedule.MinDate -or $script:dtSchedule.Value -le (Get-Date)) { $script:dtSchedule.Value = (Get-Date).Date.AddDays(1) }
+# 지난번에 저장된 시각은 쓰지 않습니다. 켤 때마다 지금부터 30분 뒤로 맞춥니다.
+$script:dtSchedule.Value = Get-StartScheduleTime
 $cardSend.Controls.Add($script:dtSchedule)
 $btnPickSchedule = New-AppButton $cardSend '달력에서 고르기' 254 166 140 30
 
@@ -10995,7 +11285,7 @@ function Show-RoomPicker([string]$Title) {
     $btnCancelPick = New-AppButton $dialog '취소' 420 466 80 38
     $btnOk.Add_Click({
         if ($list.SelectedItems.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show('목록에서 방을 한 개 골라 주세요.', '선택 필요') | Out-Null
+            [FrontMessageBox]::Show('목록에서 방을 한 개 골라 주세요.', '선택 필요') | Out-Null
             return
         }
         # 화면에 보이는 글자가 아니라 열쇠를 돌려줍니다.
@@ -11013,7 +11303,7 @@ function Show-RoomPicker([string]$Title) {
         }
     })
 
-    [void]$dialog.ShowDialog($script:form)
+    [void](Show-FrontDialog $dialog)
     $dialog.Dispose()
     return $script:pickedRoom
 }
@@ -11308,7 +11598,7 @@ function Show-HolidayManager {
     $btnApply = New-AppButton $dialog '이 날에 적용' 508 390 108 36 'strong'
     $btnApply.Add_Click({
         if ($list.SelectedIndices.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show('위 목록에서 날짜를 먼저 골라 주세요.', '공휴일 설정') | Out-Null
+            [FrontMessageBox]::Show('위 목록에서 날짜를 먼저 골라 주세요.', '공휴일 설정') | Out-Null
             return
         }
         $index = $list.SelectedIndices[0]
@@ -11318,7 +11608,7 @@ function Show-HolidayManager {
         if ($action -eq 'move') {
             $moveTo = $dtMove.Value.ToString('yyyy-MM-dd')
             if ($moveTo -eq $row.Date) {
-                [System.Windows.Forms.MessageBox]::Show('같은 날로는 옮길 수 없습니다.', '공휴일 설정') | Out-Null
+                [FrontMessageBox]::Show('같은 날로는 옮길 수 없습니다.', '공휴일 설정') | Out-Null
                 return
             }
         }
@@ -11333,7 +11623,7 @@ function Show-HolidayManager {
     $btnClose = New-AppButton $dialog '닫기' 508 436 108 36
     $btnClose.Add_Click({ $dialog.Close() })
 
-    [void]$dialog.ShowDialog($script:form)
+    [void](Show-FrontDialog $dialog)
     $dialog.Dispose()
 }
 
@@ -11342,7 +11632,7 @@ $btnShowHolidays.Add_Click({ Show-HolidayManager })
 $btnTestMyChat.Add_Click({ $script:txtTestRoom.Text = '나와의 채팅'; Sync-ConfigFromForm })
 $btnPickTestRoom.Add_Click({
     if ($script:roomEntries.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show("아직 채팅방 목록이 비어 있습니다.`r`n[2. 받을 채팅방] 화면에서 먼저 목록을 읽어 주세요.", '목록 없음') | Out-Null
+        [FrontMessageBox]::Show("아직 채팅방 목록이 비어 있습니다.`r`n[2. 받을 채팅방] 화면에서 먼저 목록을 읽어 주세요.", '목록 없음') | Out-Null
         return
     }
     $picked = Show-RoomPicker '테스트로 보낼 채팅방 고르기'
@@ -11367,8 +11657,8 @@ $script:btnHeaderStop.Add_Click({
             Update-RunButtons
             return
         }
-        $answer = [System.Windows.Forms.MessageBox]::Show(
-            "발송을 어떻게 할까요?`r`n`r`n[예] 잠깐 멈추기 (나중에 이어서 진행)`r`n[아니오] 완전히 중지 (남은 방은 보내지 않음)`r`n[취소] 계속 진행",
+        $answer = [FrontMessageBox]::Show(
+            "발송을 어떻게 할까요?`r`n`r`n[예] 잠깐 멈추기 (나중에 이어서 진행)`r`n[아니오] 완전히 중지 (남은 방도, 반복도 보내지 않음)`r`n[취소] 계속 진행",
             '발송 중지', 'YesNoCancel', 'Warning')
         if ($answer -eq 'Yes') {
             $script:pauseRequested = $true
@@ -11383,7 +11673,7 @@ $script:btnHeaderStop.Add_Click({
         return
     }
     if ($script:armed) {
-        if ([System.Windows.Forms.MessageBox]::Show('예약을 취소할까요?', '예약 취소', 'YesNo', 'Question') -ne 'Yes') { return }
+        if ([FrontMessageBox]::Show('예약을 취소할까요?', '예약 취소', 'YesNo', 'Question') -ne 'Yes') { return }
         $script:armed = $false
         $script:repeatDone = 0
         $btnArm.Enabled = $true
@@ -11404,13 +11694,13 @@ $btnPreloadNow.Add_Click({
         Sync-ConfigFromForm
         $rooms = @($script:config.Rooms | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ } | Select-Object -Unique)
         if ($rooms.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show('먼저 [2. 받을 채팅방]에서 보낼 방을 골라 주세요.', '방 미리 열기') | Out-Null
+            [FrontMessageBox]::Show('먼저 [2. 받을 채팅방]에서 보낼 방을 골라 주세요.', '방 미리 열기') | Out-Null
             return
         }
         $ask = "방 $($rooms.Count)개를 한 번씩 열어 대화가 다 불러와지는지 봅니다." + "`r`n`r`n" +
                '메시지는 보내지 않습니다.' + "`r`n" +
                '방이 많으면 시간이 걸립니다. 계속할까요?'
-        if ([System.Windows.Forms.MessageBox]::Show($ask, '방 미리 열기 (보내지 않음)', 'YesNo', 'Question') -ne 'Yes') { return }
+        if ([FrontMessageBox]::Show($ask, '방 미리 열기 (보내지 않음)', 'YesNo', 'Question') -ne 'Yes') { return }
         $script:form.Enabled = $false
         Set-StatusPill '방 미리 여는 중' 'run'
         $ok = $false
@@ -11420,12 +11710,12 @@ $btnPreloadNow.Add_Click({
         $script:form.Enabled = $true
         $script:form.Activate()
         if ($ok) { Set-StatusPill '방 미리 열기 끝' 'done' } else { Set-StatusPill '방 미리 열기 실패' 'error' }
-        [System.Windows.Forms.MessageBox]::Show('끝났습니다. 어떤 방이 잘 열렸는지는 [기록] 화면에서 볼 수 있습니다.', '방 미리 열기') | Out-Null
+        [FrontMessageBox]::Show('끝났습니다. 어떤 방이 잘 열렸는지는 [기록] 화면에서 볼 수 있습니다.', '방 미리 열기') | Out-Null
     } catch {
         $script:form.Enabled = $true
         $script:form.Activate()
         Set-StatusPill '방 미리 열기 실패' 'error'
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '방 미리 열기 실패') | Out-Null
+        [FrontMessageBox]::Show($_.Exception.Message, '방 미리 열기 실패') | Out-Null
     }
 })
 $script:btnHeaderStart.Add_Click({
@@ -11434,7 +11724,7 @@ $script:btnHeaderStart.Add_Click({
         Show-AppPage 'run'
         if (-not (Show-SendSetupDialog 'now')) { return }
         if (Confirm-LiveRun '즉시발송') { Start-BroadcastAsync }
-    } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '실행 실패') | Out-Null }
+    } catch { [FrontMessageBox]::Show($_.Exception.Message, '실행 실패') | Out-Null }
 })
 
 $btnCheckAttach.Add_Click({
@@ -11442,12 +11732,12 @@ $btnCheckAttach.Add_Click({
         Sync-ConfigFromForm
         $files = @(Get-AttachmentPaths)
         if ($files.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show('먼저 [파일 추가]로 첨부할 파일을 넣어 주세요.', '첨부 시험') | Out-Null
+            [FrontMessageBox]::Show('먼저 [파일 추가]로 첨부할 파일을 넣어 주세요.', '첨부 시험') | Out-Null
             return
         }
         $path = $files[0]
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-            [System.Windows.Forms.MessageBox]::Show("파일을 찾을 수 없습니다." + "`r`n" + $path, '첨부 시험') | Out-Null
+            [FrontMessageBox]::Show("파일을 찾을 수 없습니다." + "`r`n" + $path, '첨부 시험') | Out-Null
             return
         }
         $room = [string]$script:config.TestRoom
@@ -11455,7 +11745,7 @@ $btnCheckAttach.Add_Click({
         $ask = "'$room' 방을 열어 첨부가 붙는지만 확인합니다." + "`r`n`r`n" +
                '붙여 본 뒤 바로 치웁니다. 메시지는 보내지 않습니다.' + "`r`n`r`n" +
                "파일: $([System.IO.Path]::GetFileName($path))" + "`r`n`r`n" + '진행할까요?'
-        if ([System.Windows.Forms.MessageBox]::Show($ask, '첨부 시험 (보내지 않음)', 'YesNo', 'Question') -ne 'Yes') { return }
+        if ([FrontMessageBox]::Show($ask, '첨부 시험 (보내지 않음)', 'YesNo', 'Question') -ne 'Yes') { return }
         $script:form.Enabled = $false
         Set-StatusPill '첨부 시험 중' 'run'
         $outcome = $null
@@ -11465,17 +11755,17 @@ $btnCheckAttach.Add_Click({
         Write-RunLog "첨부 시험 ($room): $($outcome.Text)"
         if ($outcome.Ok) {
             Set-StatusPill '첨부 시험 성공' 'done'
-            [System.Windows.Forms.MessageBox]::Show($outcome.Text + "`r`n`r`n" + '이 환경에서는 첨부가 됩니다.', '첨부 시험 성공') | Out-Null
+            [FrontMessageBox]::Show($outcome.Text + "`r`n`r`n" + '이 환경에서는 첨부가 됩니다.', '첨부 시험 성공') | Out-Null
         } else {
             Set-StatusPill '첨부 시험 실패' 'error'
-            [System.Windows.Forms.MessageBox]::Show($outcome.Text + "`r`n`r`n" + '실행 기록에 그대로 남겨 두었습니다.', '첨부 시험 실패') | Out-Null
+            [FrontMessageBox]::Show($outcome.Text + "`r`n`r`n" + '실행 기록에 그대로 남겨 두었습니다.', '첨부 시험 실패') | Out-Null
         }
     } catch {
         $script:form.Enabled = $true
         $script:form.Activate()
         Set-StatusPill '첨부 시험 실패' 'error'
         Write-RunLog "첨부 시험 실패: $($_.Exception.Message)"
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '첨부 시험 실패') | Out-Null
+        [FrontMessageBox]::Show($_.Exception.Message, '첨부 시험 실패') | Out-Null
     }
 })
 
@@ -11483,7 +11773,7 @@ $btnAddFile.Add_Click({
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
     $dialog.Multiselect = $true
     $dialog.Title = '사진 또는 파일 선택'
-    if ($dialog.ShowDialog() -eq 'OK') {
+    if ($dialog.ShowDialog($script:form) -eq 'OK') {
         $already = @(Get-AttachmentPaths)
     foreach ($file in $dialog.FileNames) {
         if ($already -contains [string]$file) { continue }
@@ -11534,10 +11824,10 @@ $script:txtRoomSearch.Add_KeyDown({
 })
 $btnSearchClear.Add_Click({ $script:txtRoomSearch.Clear(); $script:txtRoomSearch.Focus() })
 $btnGroupNew.Add_Click({
-    $name = ([string][Microsoft.VisualBasic.Interaction]::InputBox('새 그룹 이름을 입력하세요. (예: 학부모, 홍보방)', '새 그룹 만들기', '')).Trim()
+    $name = ([string](Show-FrontInput '새 그룹 이름을 입력하세요. (예: 학부모, 홍보방)' '새 그룹 만들기' '')).Trim()
     if (-not $name) { return }
-    if ($name -eq '(그룹 없음)') { [System.Windows.Forms.MessageBox]::Show('그 이름은 사용할 수 없습니다.', '새 그룹') | Out-Null; return }
-    if ((Get-GroupNames) -contains $name) { [System.Windows.Forms.MessageBox]::Show('같은 이름의 그룹이 이미 있습니다.', '새 그룹') | Out-Null; return }
+    if ($name -eq '(그룹 없음)') { [FrontMessageBox]::Show('그 이름은 사용할 수 없습니다.', '새 그룹') | Out-Null; return }
+    if ((Get-GroupNames) -contains $name) { [FrontMessageBox]::Show('같은 이름의 그룹이 이미 있습니다.', '새 그룹') | Out-Null; return }
     # 그룹에도 이름이 아니라 열쇠를 넣습니다.
     # 이름만 넣으면 두 계정에 같은 이름 방이 있을 때 둘 다 딸려 들어갑니다.
     $checked = @($script:roomEntries | Where-Object { $_.Checked } | ForEach-Object { if ($_.Key) { [string]$_.Key } else { [string]$_.Name } })
@@ -11546,21 +11836,21 @@ $btnGroupNew.Add_Click({
     Update-GroupCombo
     $script:cmbGroup.SelectedItem = $name
     Write-RunLog "그룹 '$name' 을(를) 만들었습니다. (방 $($checked.Count)개)"
-    [System.Windows.Forms.MessageBox]::Show("그룹 '$name' 을(를) 만들었습니다.`r`n현재 체크된 방 $($checked.Count)개가 들어갔습니다.", '새 그룹') | Out-Null
+    [FrontMessageBox]::Show("그룹 '$name' 을(를) 만들었습니다.`r`n현재 체크된 방 $($checked.Count)개가 들어갔습니다.", '새 그룹') | Out-Null
 })
 $btnGroupAdd.Add_Click({
     $group = Get-SelectedGroupName
-    if (-not $group) { [System.Windows.Forms.MessageBox]::Show('먼저 그룹을 고르거나 새로 만들어 주세요.', '그룹에 넣기') | Out-Null; return }
+    if (-not $group) { [FrontMessageBox]::Show('먼저 그룹을 고르거나 새로 만들어 주세요.', '그룹에 넣기') | Out-Null; return }
     $checked = @($script:roomEntries | Where-Object { $_.Checked } | ForEach-Object { if ($_.Key) { [string]$_.Key } else { [string]$_.Name } })
-    if ($checked.Count -eq 0) { [System.Windows.Forms.MessageBox]::Show('그룹에 넣을 방을 먼저 체크해 주세요.', '그룹에 넣기') | Out-Null; return }
+    if ($checked.Count -eq 0) { [FrontMessageBox]::Show('그룹에 넣을 방을 먼저 체크해 주세요.', '그룹에 넣기') | Out-Null; return }
     Set-GroupRooms $group @(@(Get-GroupRooms $group) + $checked)
     Save-Config $script:config
     Write-RunLog "그룹 '$group' 에 방 $($checked.Count)개를 넣었습니다."
-    [System.Windows.Forms.MessageBox]::Show("그룹 '$group' 에 $($checked.Count)개를 넣었습니다.`r`n지금 그룹 전체는 $((Get-GroupRooms $group).Count)개입니다.", '그룹에 넣기') | Out-Null
+    [FrontMessageBox]::Show("그룹 '$group' 에 $($checked.Count)개를 넣었습니다.`r`n지금 그룹 전체는 $((Get-GroupRooms $group).Count)개입니다.", '그룹에 넣기') | Out-Null
 })
 $btnGroupCheck.Add_Click({
     $group = Get-SelectedGroupName
-    if (-not $group) { [System.Windows.Forms.MessageBox]::Show('먼저 그룹을 골라 주세요.', '그룹 체크') | Out-Null; return }
+    if (-not $group) { [FrontMessageBox]::Show('먼저 그룹을 골라 주세요.', '그룹 체크') | Out-Null; return }
     $rooms = @(Get-GroupRooms $group)
     # 열쇠로 먼저 맞춰 보고, 예전에 이름으로 저장된 그룹도 그대로 통하게 합니다.
     # 다만 이름으로 맞춘 경우에는 카카오톡이 여럿일 때 같은 이름 방이 함께 켜집니다.
@@ -11575,12 +11865,12 @@ $btnGroupCheck.Add_Click({
     })
     $message = "그룹 '$group' 의 방 $($rooms.Count)개를 체크했습니다."
     if ($missing.Count -gt 0) { $message += "`r`n`r`n목록에 없는 방 $($missing.Count)개는 건너뛰었습니다." }
-    [System.Windows.Forms.MessageBox]::Show($message, '그룹 체크') | Out-Null
+    [FrontMessageBox]::Show($message, '그룹 체크') | Out-Null
 })
 $btnGroupDelete.Add_Click({
     $group = Get-SelectedGroupName
-    if (-not $group) { [System.Windows.Forms.MessageBox]::Show('삭제할 그룹을 먼저 골라 주세요.', '그룹 삭제') | Out-Null; return }
-    if ([System.Windows.Forms.MessageBox]::Show("그룹 '$group' 을(를) 지웁니다.`r`n채팅방 목록 자체는 그대로 남습니다. 계속할까요?", '그룹 삭제', 'YesNo', 'Warning') -ne 'Yes') { return }
+    if (-not $group) { [FrontMessageBox]::Show('삭제할 그룹을 먼저 골라 주세요.', '그룹 삭제') | Out-Null; return }
+    if ([FrontMessageBox]::Show("그룹 '$group' 을(를) 지웁니다.`r`n채팅방 목록 자체는 그대로 남습니다. 계속할까요?", '그룹 삭제', 'YesNo', 'Warning') -ne 'Yes') { return }
     Remove-Group $group
     Save-Config $script:config
     Update-GroupCombo
@@ -11592,14 +11882,14 @@ $btnGroupDelete.Add_Click({
 $btnTplLoad.Add_Click({
     $name = [string]$script:cmbTemplate.SelectedItem
     if (-not $name) {
-        [System.Windows.Forms.MessageBox]::Show('불러올 문구를 골라 주세요.', '저장 메시지') | Out-Null
+        [FrontMessageBox]::Show('불러올 문구를 골라 주세요.', '저장 메시지') | Out-Null
         return
     }
     $row = Find-Template $name
     if ($null -eq $row) { return }
     if ($script:txtMessage.Text.Trim() -and $script:txtMessage.Text -ne $row.Text) {
         $ask = "지금 쓰던 문구를 '$name' 으로 바꿉니다.`r`n`r`n계속할까요?"
-        if ([System.Windows.Forms.MessageBox]::Show($ask, '저장 메시지 불러오기', 'YesNo', 'Question') -ne 'Yes') { return }
+        if ([FrontMessageBox]::Show($ask, '저장 메시지 불러오기', 'YesNo', 'Question') -ne 'Yes') { return }
     }
     $script:txtMessage.Text = $row.Text
     $script:lastTemplateName = $name
@@ -11610,14 +11900,14 @@ $btnTplLoad.Add_Click({
 $btnTplSave.Add_Click({
     $body = [string]$script:txtMessage.Text
     if (-not $body.Trim()) {
-        [System.Windows.Forms.MessageBox]::Show('먼저 위에 보낼 문구를 써 주세요.', '저장 메시지') | Out-Null
+        [FrontMessageBox]::Show('먼저 위에 보낼 문구를 써 주세요.', '저장 메시지') | Out-Null
         return
     }
-    $name = ([string][Microsoft.VisualBasic.Interaction]::InputBox('이 문구에 붙일 이름을 적어 주세요. 예: 기본 안내문', '저장 메시지 — 새로 저장', '')).Trim()
+    $name = ([string](Show-FrontInput '이 문구에 붙일 이름을 적어 주세요. 예: 기본 안내문' '저장 메시지 — 새로 저장' '')).Trim()
     if (-not $name) { return }
     if ($null -ne (Find-Template $name)) {
         $ask = "'$name' 이(가) 이미 있습니다.`r`n`r`n덮어쓸까요?"
-        if ([System.Windows.Forms.MessageBox]::Show($ask, '저장 메시지', 'YesNo', 'Question') -ne 'Yes') { return }
+        if ([FrontMessageBox]::Show($ask, '저장 메시지', 'YesNo', 'Question') -ne 'Yes') { return }
     }
     $rows = @(Get-Templates | Where-Object { $_.Name -ne $name })
     $rows += [pscustomobject]@{ Name = $name; Text = $body }
@@ -11630,16 +11920,16 @@ $btnTplSave.Add_Click({
 $btnTplUpdate.Add_Click({
     $name = [string]$script:cmbTemplate.SelectedItem
     if (-not $name) {
-        [System.Windows.Forms.MessageBox]::Show('덮어쓸 문구를 골라 주세요.', '저장 메시지') | Out-Null
+        [FrontMessageBox]::Show('덮어쓸 문구를 골라 주세요.', '저장 메시지') | Out-Null
         return
     }
     $body = [string]$script:txtMessage.Text
     if (-not $body.Trim()) {
-        [System.Windows.Forms.MessageBox]::Show('위에 쓴 문구가 비어 있습니다.', '저장 메시지') | Out-Null
+        [FrontMessageBox]::Show('위에 쓴 문구가 비어 있습니다.', '저장 메시지') | Out-Null
         return
     }
     $ask = "'$name' 에 지금 쓴 문구를 덮어씁니다.`r`n`r`n계속할까요?"
-    if ([System.Windows.Forms.MessageBox]::Show($ask, '저장 메시지 덮어쓰기', 'YesNo', 'Warning') -ne 'Yes') { return }
+    if ([FrontMessageBox]::Show($ask, '저장 메시지 덮어쓰기', 'YesNo', 'Warning') -ne 'Yes') { return }
     $rows = @()
     foreach ($row in (Get-Templates)) {
         if ($row.Name -eq $name) { $rows += [pscustomobject]@{ Name = $name; Text = $body } }
@@ -11655,7 +11945,7 @@ $btnTplDelete.Add_Click({
     $name = [string]$script:cmbTemplate.SelectedItem
     if (-not $name) { return }
     $ask = "'$name' 을(를) 지웁니다.`r`n`r`n지운 문구는 되돌릴 수 없습니다. 계속할까요?"
-    if ([System.Windows.Forms.MessageBox]::Show($ask, '저장 메시지 삭제', 'YesNo', 'Warning') -ne 'Yes') { return }
+    if ([FrontMessageBox]::Show($ask, '저장 메시지 삭제', 'YesNo', 'Warning') -ne 'Yes') { return }
     Set-Templates @(Get-Templates | Where-Object { $_.Name -ne $name })
     if ($script:lastTemplateName -eq $name) { $script:lastTemplateName = '' }
     Update-TemplateCombo
@@ -11683,27 +11973,27 @@ $btnCheckNone.Add_Click({
     Sync-ConfigFromForm
 })
 $btnAddRoom.Add_Click({
-    $name = ([string][Microsoft.VisualBasic.Interaction]::InputBox('카카오톡에 표시되는 채팅방 이름을 정확히 입력하세요.', '채팅방 직접 추가', '')).Trim()
+    $name = ([string](Show-FrontInput '카카오톡에 표시되는 채팅방 이름을 정확히 입력하세요.' '채팅방 직접 추가' '')).Trim()
     if (-not $name) { return }
-    $type = if ([System.Windows.Forms.MessageBox]::Show("'$name' 은(는) 오픈채팅방인가요?`r`n`r`n예 = 오픈채팅  /  아니오 = 일반 채팅", '채팅방 종류', 'YesNo', 'Question') -eq 'Yes') { $script:RoomTypeOpen } else { $script:RoomTypeNormal }
+    $type = if ([FrontMessageBox]::Show("'$name' 은(는) 오픈채팅방인가요?`r`n`r`n예 = 오픈채팅  /  아니오 = 일반 채팅", '채팅방 종류', 'YesNo', 'Question') -eq 'Yes') { $script:RoomTypeOpen } else { $script:RoomTypeNormal }
     [void](Add-RoomEntry $name $type $true)
     Update-RoomListView
     Sync-ConfigFromForm
 })
 $btnEditRoom.Add_Click({
-    if ($script:lstRooms.SelectedItems.Count -eq 0) { [System.Windows.Forms.MessageBox]::Show('수정할 항목을 먼저 선택하세요.', '이름 수정') | Out-Null; return }
+    if ($script:lstRooms.SelectedItems.Count -eq 0) { [FrontMessageBox]::Show('수정할 항목을 먼저 선택하세요.', '이름 수정') | Out-Null; return }
     # 줄을 되찾을 때는 화면 글자가 아니라 열쇠를 씁니다.
     # 화면 글자에는 '카카오톡 2 · ' 가 붙어 있어 그대로 쓰면 못 찾습니다.
     $currentKey = [string]$script:lstRooms.SelectedItems[0].Tag
     $entry = Get-RoomEntry $currentKey
     if ($null -eq $entry) { return }
     $current = [string]$entry.Name
-    $name = ([string][Microsoft.VisualBasic.Interaction]::InputBox('채팅방 이름을 수정하세요.', '이름 수정', $current)).Trim()
+    $name = ([string](Show-FrontInput '채팅방 이름을 수정하세요.' '이름 수정' $current)).Trim()
     if ($name -and $name -ne $current) {
         # 같은 카카오톡 안에 같은 이름이 있는지만 봅니다.
         # 다른 계정에 같은 이름이 있는 것은 정상입니다.
         $newKey = Get-RoomKeyOf ([int]$entry.Instance) $name
-        if ($null -ne (Get-RoomEntry $newKey)) { [System.Windows.Forms.MessageBox]::Show('같은 이름이 이미 목록에 있습니다.', '이름 수정') | Out-Null; return }
+        if ($null -ne (Get-RoomEntry $newKey)) { [FrontMessageBox]::Show('같은 이름이 이미 목록에 있습니다.', '이름 수정') | Out-Null; return }
         Rename-RoomInGroups $currentKey $newKey
         Rename-RoomInGroups $current $name
         $entry.Name = $name
@@ -11720,11 +12010,11 @@ $btnDeleteRoom.Add_Click({
     if ($names.Count -eq 0) { $names = @($script:lstRooms.SelectedItems | ForEach-Object { [string]$_.Tag }) }
     $names = @($names | Where-Object { $_ })
     if ($names.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show("지울 항목을 체크하거나 줄을 클릭해 선택해 주세요.", '삭제할 항목이 없습니다') | Out-Null
+        [FrontMessageBox]::Show("지울 항목을 체크하거나 줄을 클릭해 선택해 주세요.", '삭제할 항목이 없습니다') | Out-Null
         return
     }
     $body = "목록에서 $($names.Count)개 항목을 지웁니다.`r`n`r`n카카오톡의 실제 채팅방은 지워지지 않습니다. 이 프로그램의 목록에서만 빠집니다.`r`n계속할까요?"
-    if ([System.Windows.Forms.MessageBox]::Show($body, '목록에서 삭제', 'YesNo', 'Warning') -ne 'Yes') { return }
+    if ([FrontMessageBox]::Show($body, '목록에서 삭제', 'YesNo', 'Warning') -ne 'Yes') { return }
     foreach ($name in $names) {
         $entry = Get-RoomEntry $name
         if ($null -ne $entry) { [void]$script:roomEntries.Remove($entry) }
@@ -11755,7 +12045,7 @@ $btnReadOpen.Add_Click({
                     "다시 [열어 둔 채팅방 읽기]를 눌러 주세요." + "`r`n`r`n" +
                     "카카오톡이 채팅방을 한 창 안에서만 보여 주도록 설정돼 있으면" + "`r`n" +
                     "창이 따로 열리지 않습니다. 그때는 [전체 목록 읽기]를 쓰세요."
-            [System.Windows.Forms.MessageBox]::Show($help, '열어 둔 채팅방 읽기') | Out-Null
+            [FrontMessageBox]::Show($help, '열어 둔 채팅방 읽기') | Out-Null
             return
         }
 
@@ -11797,10 +12087,10 @@ $btnReadOpen.Add_Click({
         $text += "`r`n`r`n이 $($found.Count)개만 목록에 남기고 모두 체크했습니다."
         $text += "`r`n창 제목에서 가져온 이름이라 틀릴 일이 없습니다."
         $text += "`r`n`r`n보낼 방을 바꾸시려면 카카오톡에서 창을 열거나 닫은 뒤 다시 눌러 주세요."
-        [System.Windows.Forms.MessageBox]::Show($text, '열어 둔 채팅방 읽기') | Out-Null
+        [FrontMessageBox]::Show($text, '열어 둔 채팅방 읽기') | Out-Null
     } catch {
         Write-RunLog "열어 둔 채팅방 읽기 실패: $($_.Exception.Message)"
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '열어 둔 채팅방 읽기 실패') | Out-Null
+        [FrontMessageBox]::Show($_.Exception.Message, '열어 둔 채팅방 읽기 실패') | Out-Null
     }
 })
 
@@ -11808,14 +12098,14 @@ $btnReadOpen.Add_Click({
 $btnClearRooms.Add_Click({
     $count = $script:roomEntries.Count
     if ($count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show('목록이 이미 비어 있습니다.', '목록 비우기') | Out-Null
+        [FrontMessageBox]::Show('목록이 이미 비어 있습니다.', '목록 비우기') | Out-Null
         return
     }
     $ask = "저장된 채팅방 $($count)개를 모두 지웁니다." + "`r`n`r`n" +
            "카카오톡의 채팅방을 지우는 것이 아닙니다." + "`r`n" +
            "이 프로그램이 기억하고 있는 목록만 비웁니다." + "`r`n`r`n" +
            "계속할까요?"
-    if ([System.Windows.Forms.MessageBox]::Show($ask, '목록 비우기', 'YesNo', 'Warning') -ne 'Yes') { return }
+    if ([FrontMessageBox]::Show($ask, '목록 비우기', 'YesNo', 'Warning') -ne 'Yes') { return }
     Set-Roster @()
     Set-ConfigValue 'KnownRooms' @()
     Set-ConfigValue 'Rooms' @()
@@ -11826,7 +12116,7 @@ $btnClearRooms.Add_Click({
     Sync-ConfigFromForm
     try { Save-Config $script:config } catch { }
     Write-RunLog "저장된 채팅방 목록 $($count)개를 비웠습니다."
-    [System.Windows.Forms.MessageBox]::Show("목록을 비웠습니다.`r`n`r`n카카오톡에서 보낼 방을 창으로 열어 두시고 [열어 둔 채팅방 읽기]를 눌러 주세요.", '목록 비우기') | Out-Null
+    [FrontMessageBox]::Show("목록을 비웠습니다.`r`n`r`n카카오톡에서 보낼 방을 창으로 열어 두시고 [열어 둔 채팅방 읽기]를 눌러 주세요.", '목록 비우기') | Out-Null
 })
 
 # 카카오톡에 보이는 채팅방 목록을 통째로 읽어 저장합니다.
@@ -11836,7 +12126,7 @@ $btnScanRooms.Add_Click({
         Sync-ConfigFromForm
         $ready = Test-KakaoReady $true $false
         if (-not $ready.Ok) {
-            [System.Windows.Forms.MessageBox]::Show("$($ready.Reason)`r`n`r`n카카오톡에서 [채팅] 탭을 눌러 목록이 보이게 한 뒤 다시 눌러 주세요.", '먼저 확인해 주세요') | Out-Null
+            [FrontMessageBox]::Show("$($ready.Reason)`r`n`r`n카카오톡에서 [채팅] 탭을 눌러 목록이 보이게 한 뒤 다시 눌러 주세요.", '먼저 확인해 주세요') | Out-Null
             return
         }
         $before = @(Get-Roster).Count
@@ -11849,7 +12139,7 @@ $btnScanRooms.Add_Click({
                "· 지금 저장된 방: $($before)개" + "`r`n`r`n" +
                "보낼 방을 창으로 열어 두셨다면 [취소]를 누르고" + "`r`n" +
                "[열어 둔 채팅방 읽기]를 쓰시는 편이 훨씬 빠르고 정확합니다."
-        $answer = [System.Windows.Forms.MessageBox]::Show($ask, '전체 목록 읽기', 'YesNoCancel', 'Question')
+        $answer = [FrontMessageBox]::Show($ask, '전체 목록 읽기', 'YesNoCancel', 'Question')
         if ($answer -eq 'Cancel') { return }
         $exact = ($answer -eq 'Yes')
         Set-ConfigValue 'ScanExactNames' $exact
@@ -11913,13 +12203,13 @@ $btnScanRooms.Add_Click({
         } else {
             $result += "`r`n`r`n이제 보낼 방만 체크하시면 됩니다."
         }
-        [System.Windows.Forms.MessageBox]::Show($result, '채팅방 목록 새로고침') | Out-Null
+        [FrontMessageBox]::Show($result, '채팅방 목록 새로고침') | Out-Null
     } catch {
         $script:form.Enabled = $true
         $script:form.Activate()
         Set-StatusPill '목록 읽기 실패' 'error'
         Write-RunLog "목록 읽기 실패: $($_.Exception.Message)"
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '목록 읽기 실패') | Out-Null
+        [FrontMessageBox]::Show($_.Exception.Message, '목록 읽기 실패') | Out-Null
     }
 })
 $btnVerifyRoom.Add_Click({
@@ -11933,7 +12223,7 @@ $btnVerifyRoom.Add_Click({
                 "메시지는 보내지 않습니다. 다만 방이 열리므로 읽음 표시가 됩니다." + "`r`n" +
                 "진행하는 동안 마우스와 키보드를 쓰지 말아 주세요." + "`r`n`r`n" +
                 "계속할까요?"
-        if ([System.Windows.Forms.MessageBox]::Show($body, '이름 확인·보정', 'YesNo', 'Question') -ne 'Yes') { return }
+        if ([FrontMessageBox]::Show($body, '이름 확인·보정', 'YesNo', 'Question') -ne 'Yes') { return }
 
         $script:form.Enabled = $false
         Set-StatusPill '이름 확인 중' 'run'
@@ -11989,12 +12279,12 @@ $btnVerifyRoom.Add_Click({
             $text += "`r`n`r`n[못 찾은 방]`r`n" + ((@($result.NotFound) | Select-Object -First 10) -join "`r`n")
             $text += "`r`n`r`n[채팅방 목록 새로고침]을 [방을 열어 이름 확인]을 켜고 한 번 해 보세요."
         }
-        [System.Windows.Forms.MessageBox]::Show($text, '이름 확인·보정 완료') | Out-Null
+        [FrontMessageBox]::Show($text, '이름 확인·보정 완료') | Out-Null
     } catch {
         $script:form.Enabled = $true
         $script:form.Activate()
         Set-StatusPill '이름 확인 실패' 'error'
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '이름 확인·보정 실패') | Out-Null
+        [FrontMessageBox]::Show($_.Exception.Message, '이름 확인·보정 실패') | Out-Null
     }
 })
 
@@ -12092,7 +12382,7 @@ function Show-SchedulePicker([datetime]$Current) {
     $btnOk.Add_Click({ $script:scheduleConfirmed = $true; $dialog.Close() })
     $btnCancelPick.Add_Click({ $script:scheduleConfirmed = $false; $dialog.Close() })
 
-    [void]$dialog.ShowDialog($script:form)
+    [void](Show-FrontDialog $dialog)
     $dialog.Dispose()
     if ($script:scheduleConfirmed) { return $script:pickedSchedule }
     return $null
@@ -12230,7 +12520,7 @@ function Show-SendConfirm([string]$Action) {
 
     if ($rooms.Count -eq 0) { $btnGo.Enabled = $false; $lblTo.Text = '받는 채팅방이 없습니다. [2. 받을 채팅방]에서 체크해 주세요.' }
 
-    [void]$dialog.ShowDialog($script:form)
+    [void](Show-FrontDialog $dialog)
     $dialog.Dispose()
     return $script:sendConfirmResult
 }
@@ -12248,7 +12538,7 @@ function Test-NothingToSend {
 
 function Confirm-LiveRun([string]$Action) {
     if (Test-NothingToSend) {
-        [System.Windows.Forms.MessageBox]::Show(
+        [FrontMessageBox]::Show(
             "보낼 문구도 첨부 파일도 없습니다.`r`n`r`n[1. 보낼 내용] 화면에서 문구를 적거나 사진·파일을 넣어 주세요.",
             '보낼 내용이 없습니다', 'OK', 'Warning') | Out-Null
         return $false
@@ -12264,7 +12554,7 @@ function Confirm-LiveRun([string]$Action) {
             $next = Get-NextAllowedTime (Get-Date)
             $nextText = if ($null -ne $next) { "`r`n다음 발송 가능 시각: $($next.ToString('yyyy-MM-dd HH:mm'))" } else { '' }
             $body = "지금은 보내지 않도록 설정되어 있습니다.`r`n`r`n$blocked$nextText`r`n`r`n그래도 지금 보낼까요?"
-            if ([System.Windows.Forms.MessageBox]::Show($body, '발송 제한 확인', 'YesNo', 'Warning') -ne 'Yes') { return $false }
+            if ([FrontMessageBox]::Show($body, '발송 제한 확인', 'YesNo', 'Warning') -ne 'Yes') { return $false }
         }
     }
     if ([bool]$script:config.DryRun) {
@@ -12272,14 +12562,14 @@ function Confirm-LiveRun([string]$Action) {
         # 확인 창을 꺼 두신 분은 이 사실을 볼 기회가 아예 없었습니다.
         $dryAsk = "지금은 확인 전용입니다.`r`n`r`n방만 열어 보고 아무것도 보내지 않습니다.`r`n`r`n" +
                   "· [예] 확인 전용으로 진행합니다.`r`n· [아니오] 그만두고 [실제 발송] 으로 바꿉니다."
-        return ([System.Windows.Forms.MessageBox]::Show($dryAsk, '확인 전용 — 보내지 않습니다', 'YesNo', 'Warning') -eq 'Yes')
+        return ([FrontMessageBox]::Show($dryAsk, '확인 전용 — 보내지 않습니다', 'YesNo', 'Warning') -eq 'Yes')
     }
     # 확인 창을 껐다면 여기서 마지막으로 한 번만 묻습니다.
     if ([bool]$script:config.SkipSendConfirm) {
         $roomCount = @($script:config.Rooms).Count
         $interval = Get-EffectiveInterval (Get-Date)
         $body = "$Action`r`n`r`n대상 $($roomCount)개 방 · 간격 $($interval)초`r`n`r`n실제 메시지가 전송됩니다. 계속할까요?"
-        return ([System.Windows.Forms.MessageBox]::Show($body, '실제 발송 확인', 'YesNo', 'Warning') -eq 'Yes')
+        return ([FrontMessageBox]::Show($body, '실제 발송 확인', 'YesNo', 'Warning') -eq 'Yes')
     }
     return $true
 }
@@ -12367,8 +12657,9 @@ function Show-SendSetupDialog([string]$Mode) {
     Add-Row '첨부 파일' $(if ($attach.Count -gt 0) { "{0}개" -f $attach.Count } else { '(없음)' })
     Add-Row '사진 묶음' $(if ([bool]$script:config.GroupPhotos) { "{0}장씩" -f [int]$script:config.PhotoBatchSize } else { '쓰지 않음' })
     Add-Row '발송 방식' $(if ([bool]$script:config.DryRun) { '확인 전용 — 보내지 않습니다' } else { '실제 발송' })
+    # 즉시발송도 반복이 켜져 있으면 되풀이됩니다. 모르고 누르지 않게 함께 보여 줍니다.
+    Add-Row '반복' $(if ([bool]$script:chkRepeat.Checked) { "{0}분마다 다시 보냄{1}" -f [int]$script:numRepeatMinutes.Value, $(if ([int]$script:numRepeatCount.Value -gt 0) { " · 최대 $([int]$script:numRepeatCount.Value)회" } else { ' · [중지]까지' }) } else { '한 번만' })
     if ($Mode -eq 'schedule') {
-        Add-Row '반복' $(if ([bool]$script:chkRepeat.Checked) { "{0}분마다" -f [int]$script:numRepeatMinutes.Value } else { '한 번만' })
         $last = Get-LastSuccessAt
         Add-Row '최근 발송' $(if ($null -ne $last) { $last.ToString('MM-dd HH:mm') } else { '없음' })
     }
@@ -12423,7 +12714,7 @@ function Show-SendSetupDialog([string]$Mode) {
         $dialog.Close()
     })
     $btnNo.Add_Click({ $dialog.Tag = 'no'; $dialog.Close() })
-    [void]$dialog.ShowDialog()
+    [void](Show-FrontDialog $dialog)
     $result = ([string]$dialog.Tag -eq 'go')
     $dialog.Dispose()
     return $result
@@ -12486,7 +12777,7 @@ function Start-Schedule([bool]$Confirm = $true) {
         if ([bool]$script:config.DryRun) { $lines += ''; $lines += '· 확인 전용입니다. 실제로 보내지 않습니다.' }
         $lines += ''
         $lines += '계속할까요?'
-        if ([System.Windows.Forms.MessageBox]::Show(($lines -join "`r`n"), '예약 시작', 'OKCancel', 'Question') -ne 'OK') { return $false }
+        if ([FrontMessageBox]::Show(($lines -join "`r`n"), '예약 시작', 'OKCancel', 'Question') -ne 'OK') { return $false }
     }
 
     $script:armed = $true
@@ -12528,7 +12819,7 @@ function Update-RunButtons {
     $script:btnHeaderDisarm.Invalidate()
     Update-HeaderSummary
 }
-function Start-RepeatIfNeeded {
+function Start-RepeatIfNeeded([datetime]$From = $script:dtSchedule.Value) {
     if (-not [bool]$script:config.RepeatEnabled) { return }
     $limit = [int]$script:config.RepeatCount
     $script:repeatDone++
@@ -12541,7 +12832,7 @@ function Start-RepeatIfNeeded {
     # 다음 시각은 '이번 회차가 끝난 시각' 이 아니라 '원래 예정이던 시각' 에서 셉니다.
     # 끝난 시각에서 세면 회차에 걸린 시간만큼 매번 뒤로 밀립니다.
     # (30분마다로 맞춰도 한 회차가 25분 걸리면 실제로는 55분마다가 됩니다)
-    $next = $script:dtSchedule.Value.AddMinutes($minutes)
+    $next = $From.AddMinutes($minutes)
     $now = Get-Date
     if ($next -le $now) {
         # 회차가 간격보다 오래 걸렸습니다. 이미 지나간 회차는 건너뜁니다.
@@ -12554,7 +12845,7 @@ function Start-RepeatIfNeeded {
     $btnArm.Enabled = $false
     $btnCancelArm.Enabled = $true
     $limitText = if ($limit -gt 0) { "$($script:repeatDone)/$limit 회" } else { "$($script:repeatDone)회째" }
-    Write-RunLog "반복 발송: $($minutes)분 뒤 다시 보냅니다. ($limitText) → $($next.ToString('yyyy-MM-dd HH:mm'))"
+    Write-RunLog "반복 발송: $($minutes)분마다 다시 보냅니다. ($limitText) → 다음 $($next.ToString('yyyy-MM-dd HH:mm'))"
     Set-StatusPill "반복 대기 — $($next.ToString('HH:mm')) 에 다시" 'wait'
 }
 
@@ -12563,8 +12854,11 @@ function Start-RepeatIfNeeded {
 # 사람이 없는데 창이 떠 있으면 그 창 때문에 다음 회차가 통째로 밀립니다.
 function Start-BroadcastAsync([string[]]$Targets = $null, [bool]$Resume = $false, [bool]$Unattended = $false) {
     if ($script:running) { return }
+    if (-not $Unattended -and -not (Confirm-KakaoForSend $Targets $Resume)) { return }
     $script:running = $true
     $script:unattended = $Unattended
+    $startedAt = Get-Date
+    $wasArmed = [bool]$script:armed
     $script:armed = $false
     $btnArm.Enabled = $true
     $btnCancelArm.Enabled = $false
@@ -12584,6 +12878,7 @@ function Start-BroadcastAsync([string[]]$Targets = $null, [bool]$Resume = $false
     # 아래 finally 에서 $script:unattended 를 지웁니다. 그 전에 적어 둡니다.
     $wasUnattended = [bool]$Unattended
     try {
+        try { [FrontWindow]::Lower() } catch { }
         $count = Invoke-Broadcast $Targets $Resume
         $ok = $true
         $r = $script:lastRunResult
@@ -12612,6 +12907,7 @@ function Start-BroadcastAsync([string[]]$Targets = $null, [bool]$Resume = $false
         $script:unattended = $false
         # 붙잡아 둔 것을 풀어 줍니다. 오류로 끝났어도 반드시 풀립니다.
         try { [NativeKakao]::KeepAwake($false) } catch { }
+        try { [FrontWindow]::Raise() } catch { }
         Update-RunButtons
         Update-ResumeButtons
     }
@@ -12628,7 +12924,22 @@ function Start-BroadcastAsync([string[]]$Targets = $null, [bool]$Resume = $false
     # 성공했을 때만 다시 걸면, 밤새 돌리다 한 번만 실패해도 예약이 그대로 꺼집니다.
     # 그 뒤로는 아침까지 한 통도 나가지 않습니다. 실패한 방은 어차피 다음 회차에
     # 다시 시도하므로, 끝난 까닭과 상관없이 다음 회차를 걸어 둡니다.
-    try { Start-RepeatIfNeeded } catch { }
+    # 다만 사람이 [중지] 로 끝냈으면 걸지 않습니다. 멈춘 줄 알았는데 또 나가면 안 됩니다.
+    try {
+        $after = Resolve-NextAfterRun $script:cancelRequested $Unattended $wasArmed $script:dtSchedule.Value $startedAt (Get-Date)
+        if ($after.Action -eq 'stop') {
+            $script:repeatDone = 0
+            if ([bool]$script:config.RepeatEnabled) { Write-RunLog '[중지] 를 누르셔서 반복 발송도 멈췄습니다. 다시 하려면 [예약 시작] 을 눌러 주세요.' }
+        } elseif ($after.Action -eq 'keep') {
+            $script:armed = $true
+            $btnArm.Enabled = $false
+            $btnCancelArm.Enabled = $true
+            Update-RunButtons
+            Write-RunLog "걸어 둔 예약은 그대로입니다 → $($after.From.ToString('yyyy-MM-dd HH:mm'))"
+        } else { Start-RepeatIfNeeded $after.From; Update-RunButtons }
+    } catch { }
+    # 한 회차가 끝날 때마다 쌓인 것을 비웁니다.
+    try { [void](Clear-AppMemory) } catch { }
     # 이제 알립니다. 잘 끝났으면 아무 창도 뜨지 않습니다.
     #
     # 자리를 비운 예약 발송에서는 창을 아예 띄우지 않습니다.
@@ -12636,7 +12947,9 @@ function Start-BroadcastAsync([string[]]$Targets = $null, [bool]$Resume = $false
     # 창을 닫아 줄 사람도 없어서 다음 회차가 영영 오지 않습니다.
     # 밤새 돌릴 때 몇 번째부터 안 보내지던 까닭입니다. 대신 기록으로 남깁니다.
     if ($wasUnattended) {
-        try { Write-RunResultLog } catch { }
+        # 중단된 회차인데 앞 회차의 결과를 적으면, 못 보냈는데도 '모두 보냈습니다' 로 남습니다.
+        if ($ok) { try { Write-RunResultLog } catch { } }
+        elseif ($failText) { Write-RunLog "예약 발송 결과 — 보내지 못했습니다: $failText" }
     } elseif ($ok) {
         try { Show-RunResult } catch { }
     } elseif ($failText) {
@@ -12648,10 +12961,14 @@ function Start-BroadcastAsync([string[]]$Targets = $null, [bool]$Resume = $false
 # 이것은 새 회차가 아니라 앞 회차의 나머지입니다.
 # 그래서 걸려 있던 다음 예약과 반복 횟수를 그대로 돌려놓습니다.
 function Start-ResumedBroadcast([object]$Job) {
+    # 손으로 누르셨는데 로그인되기를 기다리던 것이면, 방금 누른 것과 똑같이 보냅니다.
+    if ([bool]$Job.ByHand) { Start-BroadcastAsync @($Job.Rooms) (-not [bool]$Job.Fresh) $false; return }
     $keepArmed = [bool]$script:armed
     $keepAt = $script:dtSchedule.Value
     $keepDone = [int]$script:repeatDone
     Start-BroadcastAsync @($Job.Rooms) (-not [bool]$Job.Fresh) $true
+    # 이어서 보내던 중에 [중지] 를 눌렀으면 예약도 되돌려 놓지 않습니다.
+    if ($script:cancelRequested) { $keepArmed = $false; $keepDone = 0 }
     $script:repeatDone = $keepDone
     $script:armed = $keepArmed
     if ($keepArmed) {
@@ -12682,7 +12999,6 @@ function Show-AutoCloseInfo([string]$Text, [string]$Title, [int]$Seconds = 30) {
     $dialog.MaximizeBox = $false
     $dialog.BackColor = $Theme.Bg
     $dialog.Font = $FontBase
-    $dialog.TopMost = $false
     $work = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
     if ($dialog.Height -gt ($work.Height - (S 40))) { $dialog.Height = $work.Height - (S 40) }
 
@@ -12738,7 +13054,7 @@ function Show-AutoCloseInfo([string]$Text, [string]$Title, [int]$Seconds = 30) {
     $btnClose.Add_Click({ $tick.Stop(); $dialog.Close() })
     $dialog.Add_Shown({ $tick.Start() })
     $dialog.Add_FormClosed({ $tick.Stop(); $tick.Dispose() })
-    [void]$dialog.ShowDialog()
+    [void](Show-FrontDialog $dialog)
     $dialog.Dispose()
 }
 
@@ -12826,7 +13142,7 @@ $btnRunNow.Add_Click({
         Sync-ConfigFromForm
         if (-not (Show-SendSetupDialog 'now')) { return }
         if (Confirm-LiveRun '즉시발송') { Start-BroadcastAsync }
-    } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '실행 실패') | Out-Null }
+    } catch { [FrontMessageBox]::Show($_.Exception.Message, '실행 실패') | Out-Null }
 })
 $btnArm.Add_Click({
     try {
@@ -12834,11 +13150,11 @@ $btnArm.Add_Click({
         if (-not (Show-SendSetupDialog 'schedule')) { return }
         [void](Start-Schedule $false)
     }
-    catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '예약 시작 실패') | Out-Null }
+    catch { [FrontMessageBox]::Show($_.Exception.Message, '예약 시작 실패') | Out-Null }
 })
 
 # ----- 상단 단추 -----
-# 즉시발송 : 지금 한 번만 보냅니다. 예약과는 아무 상관이 없습니다.
+# 즉시발송 : 지금 보냅니다. 걸어 둔 예약은 그대로 둡니다. 반복이 켜져 있으면 보낸 때부터 간격을 셉니다.
 # 예약 시작 / 예약 중지 : 예약을 켜고 끕니다. 어디서 눌러도 같은 일이 일어납니다.
 $script:btnHeaderArm.Add_Click({
     try {
@@ -12846,7 +13162,7 @@ $script:btnHeaderArm.Add_Click({
         if (-not (Show-SendSetupDialog 'schedule')) { return }
         [void](Start-Schedule $false)
     }
-    catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '예약 시작 실패') | Out-Null }
+    catch { [FrontMessageBox]::Show($_.Exception.Message, '예약 시작 실패') | Out-Null }
 })
 $script:btnHeaderDisarm.Add_Click({ Stop-Schedule })
 $btnCancelArm.Add_Click({ Stop-Schedule })
@@ -12856,7 +13172,7 @@ $btnTestSend.Add_Click({
         Sync-ConfigFromForm
         $room = $script:config.TestRoom
         $body = "테스트 발송`r`n`r`n대상: $room`r`n첨부: $(@($script:config.Attachments).Count)개`r`n`r`n이 방에만 실제로 메시지를 보냅니다. 계속할까요?"
-        if ([System.Windows.Forms.MessageBox]::Show($body, '테스트 발송 확인', 'YesNo', 'Question') -ne 'Yes') { return }
+        if ([FrontMessageBox]::Show($body, '테스트 발송 확인', 'YesNo', 'Question') -ne 'Yes') { return }
         $script:form.Enabled = $false
         Set-StatusPill '테스트 발송 중' 'run'
         $ok = Invoke-TestSend $false
@@ -12864,17 +13180,17 @@ $btnTestSend.Add_Click({
         $script:form.Activate()
         if ($ok) {
             Set-StatusPill '테스트 발송 성공' 'done'
-            [System.Windows.Forms.MessageBox]::Show("'$room' 에 테스트 발송했습니다. 카카오톡에서 결과를 확인하세요.", '테스트 완료') | Out-Null
+            [FrontMessageBox]::Show("'$room' 에 테스트 발송했습니다. 카카오톡에서 결과를 확인하세요.", '테스트 완료') | Out-Null
         } else {
             Set-StatusPill '테스트 실패' 'error'
-            [System.Windows.Forms.MessageBox]::Show("'$room' 채팅창을 열지 못했습니다.`r`n`r`n· 카카오톡에 그 이름의 방이 있는지`r`n· 이름이 정확히 같은지`r`n확인해 주세요.", '테스트 실패') | Out-Null
+            [FrontMessageBox]::Show("'$room' 채팅창을 열지 못했습니다.`r`n`r`n· 카카오톡에 그 이름의 방이 있는지`r`n· 이름이 정확히 같은지`r`n확인해 주세요.", '테스트 실패') | Out-Null
         }
     } catch {
         $script:form.Enabled = $true
         $script:form.Activate()
         Set-StatusPill '테스트 실패' 'error'
         Write-RunLog "테스트 실패: $($_.Exception.Message)"
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '테스트 실패') | Out-Null
+        [FrontMessageBox]::Show($_.Exception.Message, '테스트 실패') | Out-Null
     }
 })
 $btnTestDry.Add_Click({
@@ -12887,16 +13203,16 @@ $btnTestDry.Add_Click({
         $script:form.Activate()
         if ($ok) {
             Set-StatusPill '방 확인 성공' 'done'
-            [System.Windows.Forms.MessageBox]::Show("'$($script:config.TestRoom)' 채팅창을 정확히 찾았습니다. 전송은 하지 않았습니다.", '확인 완료') | Out-Null
+            [FrontMessageBox]::Show("'$($script:config.TestRoom)' 채팅창을 정확히 찾았습니다. 전송은 하지 않았습니다.", '확인 완료') | Out-Null
         } else {
             Set-StatusPill '방 확인 실패' 'error'
-            [System.Windows.Forms.MessageBox]::Show("'$($script:config.TestRoom)' 채팅창을 열지 못했습니다.", '확인 실패') | Out-Null
+            [FrontMessageBox]::Show("'$($script:config.TestRoom)' 채팅창을 열지 못했습니다.", '확인 실패') | Out-Null
         }
     } catch {
         $script:form.Enabled = $true
         $script:form.Activate()
         Set-StatusPill '방 확인 실패' 'error'
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '확인 실패') | Out-Null
+        [FrontMessageBox]::Show($_.Exception.Message, '확인 실패') | Out-Null
     }
 })
 
@@ -12962,6 +13278,36 @@ $script:chkMultiEnabled.Add_CheckedChanged({
     Clear-OpenRoomCache
     Update-MultiState
 })
+# ----- 메모리 정리 -----
+# 이 프로그램이 쓰는 메모리만 정리합니다. 카카오톡 것은 건드리지 않습니다. 줄이면 오히려 느려집니다.
+$script:memoryCleanedAt = Get-Date
+function Clear-AppMemory {
+    if ($script:running) { return 0 }
+    $proc = [System.Diagnostics.Process]::GetCurrentProcess()
+    $before = $proc.PrivateMemorySize64
+    Write-LogFlush $true
+    Clear-OpenRoomCache
+    [System.GC]::Collect()
+    [System.GC]::WaitForPendingFinalizers()
+    [System.GC]::Collect()
+    try { [NativeKakao]::TrimSelf() } catch { }
+    $script:memoryCleanedAt = Get-Date
+    $proc.Refresh()
+    return [Math]::Max(0, [int](($before - $proc.PrivateMemorySize64) / 1MB))
+}
+
+# 1분마다 봅니다. 많이 쓰고 있으면 5분 간격으로, 아니면 30분에 한 번 정리합니다.
+function Test-MemoryCleanDue([double]$PrivateMb, [double]$MinutesSince) {
+    return (($PrivateMb -ge 400 -and $MinutesSince -ge 5) -or $MinutesSince -ge 30)
+}
+function Watch-AppMemory {
+    if ($script:running) { return }
+    $mb = [System.Diagnostics.Process]::GetCurrentProcess().PrivateMemorySize64 / 1MB
+    if (-not (Test-MemoryCleanDue $mb ((Get-Date) - $script:memoryCleanedAt).TotalMinutes)) { return }
+    $freed = Clear-AppMemory
+    if ($freed -ge 20) { Write-RunLog "메모리를 자동으로 정리했습니다. ($($freed) MB)" }
+}
+
 # ----- 프로그램 상태 보기 -----
 # 무거워졌다고 느껴질 때 무엇 때문인지 볼 수 있게 합니다.
 function Update-PerfLabel {
@@ -12974,7 +13320,9 @@ function Update-PerfLabel {
         $upSec = ((Get-Date) - $proc.StartTime).TotalSeconds
         $cpuPct = if ($upSec -gt 0) { $cpuSec * 100 / ($upSec * [Environment]::ProcessorCount) } else { 0 }
         $lines = @()
-        $lines += ("메모리 {0:N0} MB   ·   CPU 평균 {1:N1}%   ·   켜 둔 시간 {2:N0}분" -f $ram, $cpuPct, ($upSec / 60))
+        $talk = 0
+        foreach ($one in @(Get-KakaoProcesses)) { $talk += $one.WorkingSet64 / 1MB }
+        $lines += ("메모리 {0:N0} MB   ·   카카오톡 {1:N0} MB   ·   CPU 평균 {2:N1}%   ·   켜 둔 시간 {3:N0}분" -f $ram, $talk, $cpuPct, ($upSec / 60))
         $lines += ("카카오톡 반응 확인 한 번 {0:N0}ms   ·   확인 주기 {1}ms   ·   속도 설정 {2}" -f $script:waitCostAvg, (Get-WaitTick), [string]$script:config.SendSpeed)
         if ($null -ne $script:runClock -and $script:progressOrder.Count -gt 0) {
             $done = 0
@@ -12996,11 +13344,9 @@ function Update-PerfLabel {
 
 $btnPerfRefresh.Add_Click({ Update-PerfLabel })
 $btnGcNow.Add_Click({
-    [System.GC]::Collect()
-    [System.GC]::WaitForPendingFinalizers()
-    [System.GC]::Collect()
+    $freed = Clear-AppMemory
     Update-PerfLabel
-    Write-RunLog '메모리를 한 번 정리했습니다.'
+    Write-RunLog "메모리를 정리했습니다. ($($freed) MB)"
 })
 # ----- 카카오톡 연결 확인 -----
 
@@ -13010,7 +13356,7 @@ $script:btnResumeRun.Add_Click({
         $saved = Import-RunProgress
         $left = @(Get-ResumableRooms $saved)
         if ($left.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show('이어서 보낼 방이 없습니다.', '이어서 발송') | Out-Null
+            [FrontMessageBox]::Show('이어서 보낼 방이 없습니다.', '이어서 발송') | Out-Null
             return
         }
         Sync-ConfigFromForm
@@ -13020,19 +13366,19 @@ $script:btnResumeRun.Add_Click({
             $ask = "저장된 발송과 지금 문구가 다릅니다." + "`r`n`r`n" +
                    "이어서 보내면 앞에 보낸 것과 다른 글이 나갑니다." + "`r`n`r`n" +
                    "그래도 이어서 보낼까요?"
-            if ([System.Windows.Forms.MessageBox]::Show($ask, '이어서 발송', 'YesNo', 'Warning') -ne 'Yes') { return }
+            if ([FrontMessageBox]::Show($ask, '이어서 발송', 'YesNo', 'Warning') -ne 'Yes') { return }
         }
         $ask2 = "저장된 발송을 이어서 진행합니다." + "`r`n`r`n" +
                 "· 남은 방: $($left.Count)개" + "`r`n" +
                 "· 시작한 때: $([string]$saved.StartedAt)" + "`r`n`r`n" +
                 "이미 보낸 방과 이미 나간 사진은 다시 보내지 않습니다." + "`r`n`r`n" +
                 "계속할까요?"
-        if ([System.Windows.Forms.MessageBox]::Show($ask2, '이어서 발송', 'YesNo', 'Question') -ne 'Yes') { return }
+        if ([FrontMessageBox]::Show($ask2, '이어서 발송', 'YesNo', 'Question') -ne 'Yes') { return }
         Restore-RunProgress $saved
         Show-AppPage 'run'
         Start-BroadcastAsync $left $true
     } catch {
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '이어서 발송 실패') | Out-Null
+        [FrontMessageBox]::Show($_.Exception.Message, '이어서 발송 실패') | Out-Null
     }
 })
 
@@ -13041,7 +13387,7 @@ $script:btnRetryFailed.Add_Click({
         $failed = @()
         if ($null -ne $script:lastRunResult) { $failed = @($script:lastRunResult.FailedRooms) }
         if ($failed.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show('다시 보낼 실패한 방이 없습니다.', '실패한 방만 다시 보내기') | Out-Null
+            [FrontMessageBox]::Show('다시 보낼 실패한 방이 없습니다.', '실패한 방만 다시 보내기') | Out-Null
             return
         }
         Sync-ConfigFromForm
@@ -13049,11 +13395,11 @@ $script:btnRetryFailed.Add_Click({
                ((@($failed) | Select-Object -First 10) -join "`r`n")
         if ($failed.Count -gt 10) { $ask += "`r`n… 외 $($failed.Count - 10)개" }
         $ask += "`r`n`r`n이미 나간 사진은 다시 보내지 않습니다. 계속할까요?"
-        if ([System.Windows.Forms.MessageBox]::Show($ask, '실패한 방만 다시 보내기', 'YesNo', 'Question') -ne 'Yes') { return }
+        if ([FrontMessageBox]::Show($ask, '실패한 방만 다시 보내기', 'YesNo', 'Question') -ne 'Yes') { return }
         Show-AppPage 'run'
         Start-BroadcastAsync $failed $true
     } catch {
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '다시 보내기 실패') | Out-Null
+        [FrontMessageBox]::Show($_.Exception.Message, '다시 보내기 실패') | Out-Null
     }
 })
 function Update-KakaoStateLabel {
@@ -13092,7 +13438,7 @@ $btnCheckKakao.Add_Click({
 $btnOpenKakao.Add_Click({
     $main = Get-MainKakaoWindow $true
     if ($null -eq $main) {
-        [System.Windows.Forms.MessageBox]::Show('PC 카카오톡이 실행되어 있지 않습니다. 카카오톡을 먼저 실행해 주세요.', '카카오톡 없음') | Out-Null
+        [FrontMessageBox]::Show('PC 카카오톡이 실행되어 있지 않습니다. 카카오톡을 먼저 실행해 주세요.', '카카오톡 없음') | Out-Null
         return
     }
     [void](Enter-KakaoForeground $main)
@@ -13148,14 +13494,14 @@ function Invoke-UpdateCheck([bool]$Silent) {
         $release = Get-LatestRelease
         Show-UpdateState $release ''
         if (-not $Silent -and -not (Test-UpdateAvailable $release)) {
-            [System.Windows.Forms.MessageBox]::Show("이미 최신 버전입니다. (v$($script:AppVersion))", '업데이트 확인') | Out-Null
+            [FrontMessageBox]::Show("이미 최신 버전입니다. (v$($script:AppVersion))", '업데이트 확인') | Out-Null
         }
     } catch {
         $message = $_.Exception.Message
         if ($message -match '404') { Show-UpdateState $null '' }
         else {
             Show-UpdateState $null $message
-            if (-not $Silent) { [System.Windows.Forms.MessageBox]::Show("업데이트 정보를 가져오지 못했습니다.`r`n$message", '업데이트 확인 실패') | Out-Null }
+            if (-not $Silent) { [FrontMessageBox]::Show("업데이트 정보를 가져오지 못했습니다.`r`n$message", '업데이트 확인 실패') | Out-Null }
         }
     }
 }
@@ -13183,7 +13529,7 @@ function Start-UpdateInstall([object]$Release, [bool]$Auto = $false) {
     if ($notes) { $body += "$notes`r`n`r`n" }
     $body += "지금 내려받아 설치할까요?`r`n`r`n· 현재 파일은 backup 폴더에 보관됩니다.`r`n· 설정과 실행 기록은 그대로 유지됩니다.`r`n· 설치가 끝나면 프로그램이 다시 시작됩니다."
     if ($Auto) { $body += "`r`n`r`n[아니오] 를 고르시면 이 버전은 다시 묻지 않습니다.`r`n그대로 쓰시다가 마음이 바뀌면 [설정] → [업데이트] 에서 받으실 수 있습니다." }
-    if ([System.Windows.Forms.MessageBox]::Show($body, '업데이트 설치', 'YesNo', 'Question') -ne 'Yes') {
+    if ([FrontMessageBox]::Show($body, '업데이트 설치', 'YesNo', 'Question') -ne 'Yes') {
         if ($Auto) {
             Set-ConfigValue 'SkipUpdateVersion' $tag
             try { Save-Config $script:config } catch { }
@@ -13197,7 +13543,7 @@ function Start-UpdateInstall([object]$Release, [bool]$Auto = $false) {
         Set-StatusPill '업데이트 내려받는 중' 'run'
         [void](Install-AppUpdate $Release)
         $script:form.Enabled = $true
-        if ([System.Windows.Forms.MessageBox]::Show('업데이트를 적용했습니다. 지금 다시 시작할까요?', '업데이트 완료', 'YesNo', 'Information') -eq 'Yes') {
+        if ([FrontMessageBox]::Show('업데이트를 적용했습니다. 지금 다시 시작할까요?', '업데이트 완료', 'YesNo', 'Information') -eq 'Yes') {
             Restart-App
         } else {
             Set-StatusPill '다시 시작하면 적용됩니다' 'done'
@@ -13206,7 +13552,7 @@ function Start-UpdateInstall([object]$Release, [bool]$Auto = $false) {
         $script:form.Enabled = $true
         Set-StatusPill '업데이트 실패' 'error'
         Write-RunLog "업데이트 실패: $($_.Exception.Message)"
-        [System.Windows.Forms.MessageBox]::Show("업데이트에 실패했습니다.`r`n$($_.Exception.Message)`r`n`r`n인터넷 연결을 확인한 뒤 다시 시도해 주세요.", '업데이트 실패') | Out-Null
+        [FrontMessageBox]::Show("업데이트에 실패했습니다.`r`n$($_.Exception.Message)`r`n`r`n인터넷 연결을 확인한 뒤 다시 시도해 주세요.", '업데이트 실패') | Out-Null
     }
 }
 
@@ -13222,18 +13568,18 @@ $btnCheckUpdate.Add_Click({
 $btnClearLogFiles.Add_Click({
     $files = @(Get-ChildItem -LiteralPath $LogDir -Filter '*.log' -File -ErrorAction SilentlyContinue)
     if ($files.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show('지울 로그 파일이 없습니다.', '로그 지우기') | Out-Null
+        [FrontMessageBox]::Show('지울 로그 파일이 없습니다.', '로그 지우기') | Out-Null
         return
     }
     $body = "로그 파일 $($files.Count)개를 지웁니다.`r`n`r`n실행 기록이 모두 사라지고 되돌릴 수 없습니다. 계속할까요?"
-    if ([System.Windows.Forms.MessageBox]::Show($body, '로그 파일 지우기', 'YesNo', 'Warning') -ne 'Yes') { return }
+    if ([FrontMessageBox]::Show($body, '로그 파일 지우기', 'YesNo', 'Warning') -ne 'Yes') { return }
     $removed = 0
     foreach ($file in $files) {
         try { Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop; $removed++ } catch { }
     }
     if ($script:txtLog) { $script:txtLog.Clear() }
     Write-RunLog "로그 파일 $($removed)개를 지웠습니다."
-    [System.Windows.Forms.MessageBox]::Show("로그 파일 $($removed)개를 지웠습니다.", '로그 지우기') | Out-Null
+    [FrontMessageBox]::Show("로그 파일 $($removed)개를 지웠습니다.", '로그 지우기') | Out-Null
 })
 $script:btnDoUpdate.Add_Click({ Start-UpdateInstall $script:latestRelease })
 $script:pnlUpdate.Add_Click({
@@ -13251,12 +13597,12 @@ $btnPrereq.Add_Click({
     try {
         $script = Join-Path $AppDir 'prereq.ps1'
         if (-not (Test-Path -LiteralPath $script)) {
-            [System.Windows.Forms.MessageBox]::Show('prereq.ps1 을 찾지 못했습니다. 프로그램을 다시 받아 주세요.', '필수 요소 확인') | Out-Null
+            [FrontMessageBox]::Show('prereq.ps1 을 찾지 못했습니다. 프로그램을 다시 받아 주세요.', '필수 요소 확인') | Out-Null
             return
         }
         Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-NoLaunch') -WorkingDirectory $AppDir
     } catch {
-        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '필수 요소 확인') | Out-Null
+        [FrontMessageBox]::Show($_.Exception.Message, '필수 요소 확인') | Out-Null
     }
 })
 $btnOpenLogs.Add_Click({ Start-Process 'explorer.exe' $LogDir })
@@ -13269,7 +13615,7 @@ $btnOpenSendLog.Add_Click({
         if ($found.Count -gt 0) { $path = $found[0].FullName }
     }
     if (-not (Test-Path -LiteralPath $path)) {
-        [System.Windows.Forms.MessageBox]::Show('아직 발송 기록이 없습니다. 한 번 보내고 나면 여기에 표로 쌓입니다.', '발송 기록') | Out-Null
+        [FrontMessageBox]::Show('아직 발송 기록이 없습니다. 한 번 보내고 나면 여기에 표로 쌓입니다.', '발송 기록') | Out-Null
         return
     }
     try { Start-Process -FilePath $path } catch { Start-Process 'explorer.exe' $LogDir }
@@ -13285,7 +13631,7 @@ $btnResetConf.Add_Click({
            '  - 등록한 카카오톡 계정과 비밀번호' + "`r`n" +
            '  - 지난 실행 기록 (logs 폴더의 기록 파일)' + "`r`n`r`n" +
            '지운 것은 되돌릴 수 없습니다. 계속할까요?'
-    if ([System.Windows.Forms.MessageBox]::Show($msg, '처음 상태로 되돌리기', 'YesNo', 'Warning') -ne 'Yes') { return }
+    if ([FrontMessageBox]::Show($msg, '처음 상태로 되돌리기', 'YesNo', 'Warning') -ne 'Yes') { return }
     $script:config = New-DefaultConfig
     Save-Config $script:config
     if (Test-Path -LiteralPath $script:AccountsPath) { Remove-Item -LiteralPath $script:AccountsPath -Force -ErrorAction SilentlyContinue }
@@ -13294,7 +13640,7 @@ $btnResetConf.Add_Click({
         try { Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop; $removed++ } catch { }
     }
     try { $script:txtLog.Clear() } catch { }
-    [System.Windows.Forms.MessageBox]::Show("처음 상태로 되돌렸습니다. 지난 실행 기록 $($removed)개도 지웠습니다." + "`r`n" + '프로그램을 다시 시작합니다.', '처음 상태로 되돌리기') | Out-Null
+    [FrontMessageBox]::Show("처음 상태로 되돌렸습니다. 지난 실행 기록 $($removed)개도 지웠습니다." + "`r`n" + '프로그램을 다시 시작합니다.', '처음 상태로 되돌리기') | Out-Null
     Restart-App
 })
 
@@ -13455,7 +13801,7 @@ function Set-AccountForm([object]$Account) {
 
 function Get-PickedAccountId {
     if ($script:lstAccounts.SelectedItems.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show('목록에서 계정을 먼저 골라 주세요.', '계정 관리') | Out-Null
+        [FrontMessageBox]::Show('목록에서 계정을 먼저 골라 주세요.', '계정 관리') | Out-Null
         return ''
     }
     return [string]$script:lstAccounts.SelectedItems[0].Tag
@@ -13485,7 +13831,7 @@ $btnAccountSave.Add_Click({
         Reset-KakaoWatch
         Write-RunLog '카카오톡 계정을 저장했습니다.'
         Set-StatusPill '계정 저장됨' 'done'
-    } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '계정 저장') | Out-Null }
+    } catch { [FrontMessageBox]::Show($_.Exception.Message, '계정 저장') | Out-Null }
     Update-WatchLabel
 })
 $btnAccountUse.Add_Click({
@@ -13497,15 +13843,15 @@ $btnAccountUse.Add_Click({
         Update-AccountList
         Reset-KakaoWatch
         Write-RunLog "자동 로그인에 쓸 계정을 바꿨습니다: $((Get-KakaoAccount $id).Name)"
-    } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '계정 관리') | Out-Null }
+    } catch { [FrontMessageBox]::Show($_.Exception.Message, '계정 관리') | Out-Null }
 })
 $btnAccountDelete.Add_Click({
     $id = Get-PickedAccountId
     if (-not $id) { return }
     $name = [string](Get-KakaoAccount $id).Name
-    if ([System.Windows.Forms.MessageBox]::Show("'$name' 계정을 이 프로그램에서 지울까요?`r`n`r`n카카오계정 자체는 그대로 있습니다.", '계정 삭제', 'YesNo', 'Question') -ne 'Yes') { return }
+    if ([FrontMessageBox]::Show("'$name' 계정을 이 프로그램에서 지울까요?`r`n`r`n카카오계정 자체는 그대로 있습니다.", '계정 삭제', 'YesNo', 'Question') -ne 'Yes') { return }
     try { Remove-KakaoAccount $id; Set-AccountForm $null; Update-AccountList; Write-RunLog '카카오톡 계정을 지웠습니다.' }
-    catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, '계정 삭제') | Out-Null }
+    catch { [FrontMessageBox]::Show($_.Exception.Message, '계정 삭제') | Out-Null }
 })
 $script:chkWatch.Add_CheckedChanged({
     Set-ConfigValue 'KakaoWatchEnabled' ([bool]$script:chkWatch.Checked)
@@ -13520,16 +13866,16 @@ $script:chkAutoResume.Add_CheckedChanged({
 $btnWatchState.Add_Click({ Update-WatchLabel })
 $btnLoginNow.Add_Click({
     if (Test-MultiKakaoEnabled) {
-        [System.Windows.Forms.MessageBox]::Show('여러 카카오톡 함께 쓰기를 켜 두셨을 때는 쓸 수 없습니다.', '지금 로그인') | Out-Null
+        [FrontMessageBox]::Show('여러 카카오톡 함께 쓰기를 켜 두셨을 때는 쓸 수 없습니다.', '지금 로그인') | Out-Null
         return
     }
     if ($null -eq (Get-ActiveKakaoAccount)) {
-        [System.Windows.Forms.MessageBox]::Show('먼저 계정을 저장해 주세요.', '지금 로그인') | Out-Null
+        [FrontMessageBox]::Show('먼저 계정을 저장해 주세요.', '지금 로그인') | Out-Null
         return
     }
     $now = (Get-KakaoState).State
     if ($now -eq 'ready' -or $now -eq 'locked') {
-        [System.Windows.Forms.MessageBox]::Show("이미 로그인되어 있습니다.`r`n`r`n다른 계정을 쓰시려면 카카오톡에서 로그아웃한 뒤 눌러 주세요.", '지금 로그인') | Out-Null
+        [FrontMessageBox]::Show("이미 로그인되어 있습니다.`r`n`r`n다른 계정을 쓰시려면 카카오톡에서 로그아웃한 뒤 눌러 주세요.", '지금 로그인') | Out-Null
         return
     }
     Reset-KakaoWatch
@@ -13607,13 +13953,43 @@ $timer.Add_Tick({
             }
             return
         }
-        # 카카오톡을 다시 켜는 중이면 끝날 때까지 기다립니다. 지금 시작하면 전부 실패합니다.
-        if (Test-KakaoRecovering) {
-            $script:lblCountdown.Text = '카카오톡을 다시 켜는 중입니다. 준비되면 바로 보냅니다.'
+        # 보내기 직전에 카카오톡 상태를 꼭 봅니다. 꺼졌거나 로그인 화면이면 전부 실패합니다.
+        $gap = [Math]::Max(1, [int]$script:numRepeatMinutes.Value)
+        $repeats = [bool]$script:chkRepeat.Checked
+        $state = Get-KakaoStateSafe
+        $gate = Resolve-SendGate $state (Test-WatchEnabled) ([string]$script:watch.Phase) (-$remaining.TotalMinutes) $(if ($repeats) { [Math]::Max(5, $gap) } else { 30 })
+        if ($gate -ne 'go') {
+            $what = Get-KakaoBlockText $state
+            if ($gate -eq 'recover') { $script:watch.ForSend = $true }
+            if ($gate -eq 'skip') {
+                $script:waitNoted = $false
+                if ($repeats) {
+                    $next = $script:dtSchedule.Value
+                    while ($next -le (Get-Date)) { $next = $next.AddMinutes($gap) }
+                    $script:dtSchedule.Value = $next
+                    Write-RunLog "$what. 이번 회차는 보내지 않고 다음 $($next.ToString('yyyy-MM-dd HH:mm')) 에 다시 봅니다."
+                } else {
+                    $script:armed = $false
+                    $btnArm.Enabled = $true
+                    $btnCancelArm.Enabled = $false
+                    $script:lblCountdown.Text = "$what. 30분을 기다려도 준비되지 않아 예약을 껐습니다."
+                    Set-StatusPill '카카오톡이 준비되지 않아 못 보냄' 'error'
+                    Write-RunLog "$what. 30분을 기다려도 준비되지 않아 예약을 껐습니다. 보내지 않았습니다."
+                    Update-RunButtons
+                }
+                return
+            }
+            $how = if ($gate -eq 'recover') { '다시 로그인하는 중입니다. 준비되면 바로 보냅니다.' } else { '로그인하시거나 잠금을 풀어 주시면 바로 보냅니다.' }
+            if (-not $script:waitNoted) {
+                $script:waitNoted = $true
+                Write-RunLog "예약 시각이 되었지만 $what. $how"
+            }
+            $script:lblCountdown.Text = "$what. $how"
             $script:lblCountdown.ForeColor = $Theme.Warning
-            Set-StatusPill '카카오톡 복구 중' 'wait'
+            Set-StatusPill $(if ($gate -eq 'recover') { '카카오톡 복구 중' } else { '카카오톡 확인 필요' }) $(if ($gate -eq 'recover') { 'wait' } else { 'error' })
             return
         }
+        $script:waitNoted = $false
         $script:lblCountdown.Text = '예약 시각이 되어 실행합니다.'
         Start-BroadcastAsync $null $false $true
     } else {
@@ -13627,12 +14003,12 @@ $timer.Start()
 
 $script:form.Add_FormClosing({
     if ($script:running) {
-        [System.Windows.Forms.MessageBox]::Show('작업이 실행 중입니다. 끝난 뒤에 닫아 주세요.', '종료 불가') | Out-Null
+        [FrontMessageBox]::Show('작업이 실행 중입니다. 끝난 뒤에 닫아 주세요.', '종료 불가') | Out-Null
         $_.Cancel = $true
         return
     }
     if ($script:armed) {
-        if ([System.Windows.Forms.MessageBox]::Show('창을 닫으면 예약이 취소됩니다. 종료할까요?', '예약 취소 확인', 'YesNo', 'Warning') -ne 'Yes') {
+        if ([FrontMessageBox]::Show('창을 닫으면 예약이 취소됩니다. 종료할까요?', '예약 취소 확인', 'YesNo', 'Warning') -ne 'Yes') {
             $_.Cancel = $true
             return
         }
@@ -13655,7 +14031,7 @@ $startupTimer.Add_Tick({
             $dryBody = "지금은 확인 전용으로 되어 있습니다.`r`n`r`n" +
                        "방만 열어 보고 아무것도 보내지 않습니다. 예약 발송도 나가지 않습니다.`r`n`r`n" +
                        "· [예] 지금 [실제 발송] 으로 바꿉니다.`r`n· [아니오] 확인 전용 그대로 둡니다."
-            if ([System.Windows.Forms.MessageBox]::Show($dryBody, '확인 전용입니다 — 보내지 않습니다', 'YesNo', 'Warning') -eq 'Yes') {
+            if ([FrontMessageBox]::Show($dryBody, '확인 전용입니다 — 보내지 않습니다', 'YesNo', 'Warning') -eq 'Yes') {
                 $script:rdoLive.Checked = $true
                 Sync-ConfigFromForm
                 Write-RunLog '확인 전용을 실제 발송으로 바꿨습니다.'
@@ -13676,7 +14052,10 @@ $startupTimer.Add_Tick({
 # 방해금지·공휴일 안내를 1분마다 갱신합니다.
 $limitTimer = New-Object System.Windows.Forms.Timer
 $limitTimer.Interval = 60000
-$limitTimer.Add_Tick({ try { Update-LimitStateLabel } catch { } })
+$limitTimer.Add_Tick({
+    try { Update-LimitStateLabel } catch { }
+    try { Watch-AppMemory; Update-PerfLabel } catch { }
+})
 $limitTimer.Start()
 
 # ---------------------------------------------------------------------------
@@ -13803,10 +14182,9 @@ function Show-SplashScreen {
     } else {
         if ($instances.Count -gt 1) {
             $names = @($instances | ForEach-Object { Get-KakaoInstanceLabel $_ })
-            $pick = [Microsoft.VisualBasic.Interaction]::InputBox(
+            $pick = Show-FrontInput (
                 "카카오톡이 여러 개 실행 중입니다. 사용할 번호를 입력하세요.`r`n`r`n" +
-                (($names | ForEach-Object -Begin { $i = 0 } -Process { $i++; "$i. $_" }) -join "`r`n"),
-                '카카오톡 창 선택', '1')
+                (($names | ForEach-Object -Begin { $i = 0 } -Process { $i++; "$i. $_" }) -join "`r`n")) '카카오톡 창 선택' '1'
             $index = 0
             if ([int]::TryParse(([string]$pick).Trim(), [ref]$index) -and $index -ge 1 -and $index -le $instances.Count) {
                 $script:selectedKakaoProcessId = $instances[$index - 1].ProcessId
@@ -14143,7 +14521,7 @@ $script:form.Add_Shown({
             Start-UpdateInstall $script:latestRelease
             if ($null -ne $script:latestRelease) {
                 # 업데이트를 하지 않으면 사용할 수 없습니다.
-                if ([System.Windows.Forms.MessageBox]::Show(
+                if ([FrontMessageBox]::Show(
                     "새 버전으로 업데이트해야 사용할 수 있습니다.`r`n`r`n다시 시도할까요? [아니오]를 누르면 종료합니다.",
                     '업데이트 필요', 'YesNo', 'Warning') -ne 'Yes') {
                     $script:armed = $false
