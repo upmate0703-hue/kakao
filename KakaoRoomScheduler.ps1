@@ -74,6 +74,18 @@ public static class NativeKakao {
         IntPtr result;
         SendTimedText(hWnd, msg, wParam, lParam, 0, WaitMs, out result);
     }
+    // 컴퓨터 전체가 얼마나 바쁜지(%) 봅니다. 지난번에 물은 때부터 지금까지의 평균입니다.
+    [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+    static long lastIdle, lastTotal; static double lastBusy; static int lastBusyAt;
+    public static double CpuBusy() {
+        long idle, kernel, user;
+        if (lastTotal != 0 && unchecked(Environment.TickCount - lastBusyAt) < 300) { return lastBusy; }
+        if (!GetSystemTimes(out idle, out kernel, out user)) { return 0; }
+        long total = kernel + user;
+        if (lastTotal != 0 && total > lastTotal) { lastBusy = 100.0 * (1.0 - (double)(idle - lastIdle) / (total - lastTotal)); }
+        lastIdle = idle; lastTotal = total; lastBusyAt = Environment.TickCount;
+        return lastBusy;
+    }
     // 창이 대답하는지 봅니다. 빈 메시지를 보내고 정한 시간까지만 기다립니다.
     public static bool Responds(IntPtr hWnd, uint ms) {
         IntPtr result;
@@ -2002,6 +2014,17 @@ function Test-KakaoReady([bool]$Restore = $false, [bool]$NeedSearch = $false) {
         $main = Get-MainKakaoWindow
         $layout = Get-KakaoLayout $main
     }
+    # 창을 막 되살렸거나 컴퓨터가 느리면 목록이 늦게 나타납니다. 바로 포기하지 않습니다.
+    if ($Restore -and $null -eq $layout.List) {
+        $until = (Get-Date).AddMilliseconds(1200 * $script:slowNow)
+        while ($null -eq $layout.List -and (Get-Date) -lt $until) {
+            Start-Sleep -Milliseconds 200
+            $again = Get-MainKakaoWindow
+            if ($null -eq $again) { break }
+            $main = $again
+            $layout = Get-KakaoLayout $main
+        }
+    }
     if ($null -eq $layout.List) {
         return [pscustomobject]@{ Ok = $false; Reason = '채팅방 목록 영역을 찾지 못했습니다. 카카오톡에서 채팅 또는 오픈채팅 탭을 눌러 목록이 보이게 해 주세요.'; Layout = $layout }
     }
@@ -2301,7 +2324,8 @@ function Wait-ChatWindowReady([object]$Chat, [string]$Room, [int]$TimeoutMs = 80
     # 전송할 때 다시 확인하고 필요하면 다시 보냅니다.
     $left = [int]($deadline - (Get-Date)).TotalMilliseconds
     $settled = $true
-    if ($left -gt 200) { $settled = Wait-ChatContentSettled $found.Window $left }
+    # 움직이는 그림이 있는 방은 끝내 멈추지 않습니다. 한도가 늘어도 여기서는 8초를 넘기지 않습니다.
+    if ($left -gt 200) { $settled = Wait-ChatContentSettled $found.Window ([Math]::Min(8000, $left)) }
     return [pscustomobject]@{ Window = $found.Window; InputBox = $found.Box; Settled = $settled }
 }
 function Get-ChatInputControl([object]$ChatWindow) {
@@ -3122,7 +3146,78 @@ function Wait-Until([scriptblock]$Check, [int]$TimeoutMs, [int]$Stable = 1) {
 #   빠름        : 초고속보다 조금 넉넉합니다.
 #   자동        : 카카오톡 반응 속도를 보고 스스로 고릅니다.  ← 기본값
 #   안정성 우선 : 느린 PC 나 카카오톡이 자주 버벅일 때.
-function Get-SpeedTuning {
+# ----- 느려진 컴퓨터에 맞추기 -----
+# 기다리는 한도가 짧으면, 느려졌을 때 잘 되고 있는 일을 실패로 보고 다시 합니다.
+# 그러면 못 보내거나 같은 글이 두 번 갈 수 있습니다. 그래서 느려진 만큼 한도를 늘립니다.
+# 확인되는 즉시 넘어가므로, 빠를 때는 늘어난 한도가 시간을 잡아먹지 않습니다.
+$script:slowNow = 1
+$script:slowBoost = 1
+$script:slowOkStreak = 0
+# 보냈는데 올라온 것을 확인하지 못한 채팅창과, 보내기 전 대화창의 모습
+$script:lateCheck = @{}
+
+# 1(보통) ~ 4(아주 느림)
+#   LagMs : 카카오톡이 대답하기까지 / CostMs : 우리 확인 한 번 / Cpu : 컴퓨터 전체 사용률 / Boost : 방금 실패해서 늘린 정도
+function Resolve-SlowFactor([double]$LagMs, [double]$CostMs, [double]$Cpu, [int]$Boost) {
+    $f = 1
+    if ($LagMs -gt 1500) { $f = 4 } elseif ($LagMs -gt 500) { $f = 3 } elseif ($LagMs -gt 150) { $f = 2 }
+    $c = if ($CostMs -gt 400) { 4 } elseif ($CostMs -gt 150) { 3 } elseif ($CostMs -gt 60) { 2 } else { 1 }
+    $u = if ($Cpu -ge 95) { 3 } elseif ($Cpu -ge 85) { 2 } else { 1 }
+    return [Math]::Min(4, [Math]::Max([Math]::Max($f, $c), [Math]::Max($u, $Boost)))
+}
+
+# 방 하나를 시작할 때마다 다시 잽니다. 나아질 때는 한 단계씩만 내립니다.
+function Update-SlowFactor([object]$Window) {
+    $lag = 0.0
+    $cpu = 0.0
+    try {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $alive = [NativeKakao]::Responds([IntPtr]$Window.Handle, 4000)
+        $lag = $sw.Elapsed.TotalMilliseconds
+        if (-not $alive -and [NativeKakao]::IsWindowHung([IntPtr]$Window.Handle)) { $lag = 4000 }
+        $cpu = [NativeKakao]::CpuBusy()
+    } catch { }
+    $was = $script:slowNow
+    $script:slowNow = [Math]::Max((Resolve-SlowFactor $lag $script:waitCostAvg $cpu $script:slowBoost), $was - 1)
+    if ($was -eq 1 -and $script:slowNow -gt 1) {
+        Write-RunLog ("컴퓨터나 카카오톡이 느려져 기다리는 시간을 늘립니다. (카카오톡 반응 {0:N0}ms / CPU {1:N0}%)" -f $lag, $cpu)
+    } elseif ($was -gt 1 -and $script:slowNow -eq 1) { Write-RunLog '속도가 돌아와 기다리는 시간을 원래대로 합니다.' }
+}
+
+# 시간이 모자라 실패한 것 같으면 다음 방부터 더 넉넉히 기다립니다. 다섯 번 잘 되면 한 단계 내립니다.
+function Add-SlowOutcome([bool]$Ok, [string]$Why) {
+    if ($Ok) {
+        $script:slowOkStreak++
+        if ($script:slowOkStreak -ge 5 -and $script:slowBoost -gt 1) { $script:slowBoost--; $script:slowOkStreak = 0 }
+        return
+    }
+    $script:slowOkStreak = 0
+    if ($Why -match 'ROOM_OPEN_FAILED|INPUT_FAILED|SEND_ACTION_FAILED|SEND_VERIFY_FAILED|NOT_RESPONDING|ATTACH_FAILED') {
+        $script:slowBoost = [Math]::Min(3, $script:slowBoost + 1)
+    }
+}
+
+function Reset-SlowFactor { $script:slowNow = 1; $script:slowBoost = 1; $script:slowOkStreak = 0; $script:lateCheck = @{} }
+
+# 성능 모드의 값에 느려진 정도를 곱합니다.
+# Cleared 와 Landed 는 모자라면 같은 글을 다시 보내게 되므로 빠를 때도 넉넉히 둡니다.
+function Expand-SpeedTuning([object]$Base, [int]$Factor) {
+    $f = [Math]::Max(1, [Math]::Min(4, $Factor))
+    return [pscustomobject]@{
+        Name = $Base.Name; Factor = $f
+        Settle = [Math]::Min(8000, $Base.Settle * $f)
+        Foreground = [Math]::Min(2500, $Base.Foreground * $f)
+        Input = 1200 * $f
+        Cleared = [Math]::Min(12000, [Math]::Max(3000, $Base.Cleared) * $f)
+        Landed = [Math]::Min(20000, [Math]::Max(5000, $Base.Landed) * $f)
+        PreviewEach = [Math]::Min(4000, $Base.PreviewEach * $f)
+        AttachWait = $Base.AttachWait + 3000 * ($f - 1)
+        OpenTimeout = $Base.OpenTimeout
+    }
+}
+function Get-SpeedTuning { return (Expand-SpeedTuning (Get-SpeedBase) $script:slowNow) }
+
+function Get-SpeedBase {
     $mode = [string]$script:config.SendSpeed
     if ($mode -eq '자동') {
         # 확인 한 번이 얼마나 걸리는지 보고 고릅니다.
@@ -4233,7 +4328,6 @@ function Get-DeliveryState([string]$Room) {
 # 진행 상황 행은 처음에 열쇠로 만들어 두므로, 갱신도 열쇠로 해야 같은 줄이 바뀝니다.
 # 이름으로 갱신하면 줄이 하나 더 생기고 원래 줄은 '대기' 인 채로 남습니다.
 function Send-ToChatWindow([object]$Chat, [string]$Room, [object]$Content, [bool]$CloseWhenDone = $true, [string]$ProgressKey = '') {
-    $tune = Get-SpeedTuning
     Start-StageLog
     $Room2 = if ($ProgressKey) { $ProgressKey } else { $Room }
     Set-SendProgress $Room2 '채팅방 확인' ''
@@ -4243,8 +4337,10 @@ function Send-ToChatWindow([object]$Chat, [string]$Room, [object]$Content, [bool
         if ($CloseWhenDone) { Close-ChatWindow $Chat }
         return $false
     }
-    # 방 열림 대기는 설정값과 성능 모드 중 짧은 쪽을 씁니다.
-    $openMs = [Math]::Min([Math]::Max(1000, [int]$Content.OpenTimeoutMs), $tune.OpenTimeout)
+    Update-SlowFactor $Chat
+    $tune = Get-SpeedTuning
+    # 방 열림 대기는 설정값과 성능 모드 중 짧은 쪽을 쓰고, 느려졌으면 그만큼 늘립니다.
+    $openMs = [Math]::Min(30000, [Math]::Min([Math]::Max(1000, [int]$Content.OpenTimeoutMs), $tune.OpenTimeout) * $tune.Factor)
     $ready = Wait-ChatWindowReady $Chat $Room $openMs
     Add-Stage '방 확인'
     if ($null -eq $ready) {
@@ -4291,7 +4387,7 @@ function Send-ToChatWindow([object]$Chat, [string]$Room, [object]$Content, [bool
     # 첨부가 없으면 이 구역을 통째로 지나갑니다.
     $files = @($Content.Attachments)
     if ($files.Count -gt 0) {
-        $waitMs = [Math]::Min([Math]::Max(300, [int]$Content.AttachmentWaitMs), $tune.AttachWait)
+        $waitMs = [Math]::Min([Math]::Max(300, [int]$Content.AttachmentWaitMs) + 3000 * ($tune.Factor - 1), $tune.AttachWait)
         Set-SendProgress $Room2 '파일 첨부 중' ''
         # 이미 보낸 파일은 빼고 묶습니다. 다시 할 때 같은 사진을 또 보내면 안 됩니다.
         $left = @()
@@ -4500,6 +4596,8 @@ function Test-ChatMessageLanded([object]$List, [string]$Before, [int]$TimeoutMs)
     while ((Get-Date) -lt $deadline) {
         $now = Get-ChatTailSignature $List
         if ($now -and $now -ne $Before) { return $true }
+        # 오래 기다릴 수 있으므로 그동안에도 화면과 [중지] 가 움직이게 합니다.
+        [System.Windows.Forms.Application]::DoEvents()
         Start-Sleep -Milliseconds (Get-WaitTick)
     }
     return $false
@@ -4551,6 +4649,7 @@ function Set-SendWayResult([string]$Way) {
 
 function Add-ChatMessageText([object]$Chat, [object]$InputBox, [string]$Message, [string]$Way) {
     # 입력칸이 키보드 입력을 받는 상태여야 글이 들어가고 Enter 도 먹습니다.
+    $tune = Get-SpeedTuning
     [void](Enter-ChatInputFocus $Chat $InputBox)
     Reset-ChatInput $InputBox
     switch ($Way) {
@@ -4579,22 +4678,26 @@ function Add-ChatMessageText([object]$Chat, [object]$InputBox, [string]$Message,
         }
         default { return $false }
     }
-    if ((Get-ChatInputState $InputBox $Message) -ne '그대로') { return $false }
+    # 느리면 글이 늦게 들어갑니다. 들어갈 때까지 봅니다.
+    # 서둘러 다음 방법으로 넘어가면 뒤늦게 들어온 글과 겹칩니다.
+    if (-not (Wait-Until { (Get-ChatInputState $InputBox $Message) -eq '그대로' } $tune.Input 1)) { return $false }
 
     # 글자는 들어갔는데 전송 버튼이 안 켜지는 경우가 있습니다.
     # 카카오톡이 붙여넣은 글을 사람이 친 것으로 인정하지 않은 것입니다.
     # 그대로 Enter 를 눌러 봐야 먹통이라, 눌러 보기 전에 여기서 걸러 냅니다.
     $ready = Test-ChatSendReady $Chat $InputBox
     if ($ready -ne 'no') { return $true }
+    # 느릴 때는 버튼이 늦게 그려집니다.
+    if ($tune.Factor -gt 1 -and (Wait-Until { (Test-ChatSendReady $Chat $InputBox) -ne 'no' } (700 * $tune.Factor) 1)) { return $true }
 
     # 바로 포기하지 않고 한 번 깨워 봅니다.
     # 공백을 하나 넣었다 지우면 진짜 입력이 있었던 것이 되어 버튼이 켜집니다.
     # 이러면 빠른 붙여넣기를 그대로 쓸 수 있습니다.
     try {
         [NativeKakao]::SendChar($InputBox.Handle, 32)
-        Start-Sleep -Milliseconds 140
+        Start-Sleep -Milliseconds (140 * $tune.Factor)
         [NativeKakao]::PressKey($InputBox.Handle, 0x08)
-        Start-Sleep -Milliseconds 240
+        Start-Sleep -Milliseconds (240 * $tune.Factor)
     } catch { }
     if ((Get-ChatInputState $InputBox $Message) -ne '그대로') { return $false }
     if ((Test-ChatSendReady $Chat $InputBox) -ne 'no') {
@@ -4632,6 +4735,23 @@ function Send-ChatText([object]$Chat, [object]$InputBox, [string]$Message, [int]
     # 안 되는 것을 방마다 다시 시도하면 방 300개에서 몇 분을 그냥 버립니다.
     # 다음 실행에서는 다시 붙여넣기부터 해 봅니다. 그 사이에 사정이 달라질 수 있습니다.
     $ways = @(Get-SendWayOrder $script:preferredSendWay ([bool]$script:pasteFailed))
+
+    # 앞 회차에 이 창으로 보냈는데 확인만 못 했다면, 다시 보내기 전에 대화창부터 봅니다.
+    # 그 사이에 글이 올라왔으면 늦게 간 것입니다. 또 보내면 같은 글이 두 번 갑니다.
+    $lateKey = [string]$Chat.Handle
+    if ($script:lateCheck.ContainsKey($lateKey)) {
+        $old = $script:lateCheck[$lateKey]
+        $script:lateCheck.Remove($lateKey)
+        if ($old.Message -ceq $Message -and $null -ne $list) {
+            $tail = Get-ChatTailSignature $list
+            if ($tail -and $tail -ne $old.Before) {
+                $script:lastSendUnverified = $true
+                return '앞 회차에 보낸 글이 늦게 올라옴'
+            }
+        }
+    }
+    # 처음 Enter 를 누른 때부터 잽니다. 방법을 바꿔도 다시 재지 않습니다.
+    $sinceEnter = New-Object System.Diagnostics.Stopwatch
     foreach ($way in $ways) {
         # 보내기 전 대화창 모습을 기억해 둡니다.
         # 보낸 뒤 이것과 견주어 글이 실제로 올라왔는지 확인합니다.
@@ -4646,19 +4766,37 @@ function Send-ChatText([object]$Chat, [object]$InputBox, [string]$Message, [int]
             continue
         }
 
+        # 앞에서 통한 방법을 먼저 씁니다. 안 되는 방법을 방마다 기다리지 않게 합니다.
         $presses = @('입력칸에 Enter', '창을 앞으로 가져와 Enter')
-        foreach ($press in $presses) {
-            if ((Get-ChatInputState $InputBox $Message) -ne '그대로') { break }
-            if ($press -eq '입력칸에 Enter') {
-                [void](Enter-ChatInputFocus $Chat $InputBox)
-                [NativeKakao]::PressKey($InputBox.Handle, 0x0D)
-            } else {
-                if (-not (Enter-ChatForeground $Chat $InputBox)) { continue }
-                [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+        if ($script:frontEnterFirst) { $presses = @('창을 앞으로 가져와 Enter', '입력칸에 Enter') }
+        $pressed = 0
+        $doneWith = ''
+        foreach ($press in @($presses + '늦게 비워짐')) {
+            $now = Get-ChatInputState $InputBox $Message
+            # 느린 컴퓨터에서는 기다림이 끝난 뒤에야 Enter 가 먹기도 합니다.
+            # 누른 뒤에 비었으면 보낸 것입니다. 여기서 글을 다시 넣으면 두 번 갑니다.
+            $late = ($pressed -gt 0 -and $now -eq '비어있음')
+            if ($press -eq '늦게 비워짐' -and $pressed -gt 0 -and $now -eq '그대로') {
+                # 다른 방법으로 다시 넣기 전에 한 번 더 넉넉히 기다립니다.
+                $late = [bool](Wait-ChatInputCleared $InputBox ($tune.Cleared * 2))
             }
-            if (-not (Wait-ChatInputCleared $InputBox $tune.Cleared)) {
-                $script:lastSendProblem = "SEND_ACTION_FAILED — '$way' 로 넣고 Enter 를 눌렀지만 입력칸이 그대로입니다."
-                continue
+            if (-not $late) {
+                if ($now -ne '그대로' -or $press -eq '늦게 비워짐') { break }
+                if ($press -eq '입력칸에 Enter') {
+                    [void](Enter-ChatInputFocus $Chat $InputBox)
+                    [NativeKakao]::PressKey($InputBox.Handle, 0x0D)
+                } else {
+                    if (-not (Enter-ChatForeground $Chat $InputBox)) { continue }
+                    [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+                }
+                $sinceEnter.Start()
+                $pressed++
+                $doneWith = $press
+                if (-not (Wait-ChatInputCleared $InputBox $tune.Cleared)) {
+                    $script:lastSendProblem = "SEND_ACTION_FAILED — '$way' 로 넣고 Enter 를 눌렀지만 입력칸이 그대로입니다."
+                    continue
+                }
+                $script:frontEnterFirst = ($press -ne '입력칸에 Enter')
             }
             # 입력칸이 비워진 것만으로는 보냈다고 할 수 없습니다.
             # 카카오톡이 글을 그냥 지워 버리는 경우가 있고, 그때도 입력칸은 빕니다.
@@ -4676,15 +4814,18 @@ function Send-ChatText([object]$Chat, [object]$InputBox, [string]$Message, [int]
                     Write-RunLog '대화창 그림을 뜨지 못해 글이 올라온 것을 확인할 수 없습니다. 보낸 뒤 카카오톡에서 직접 확인해 주세요.'
                 }
                 $script:preferredSendWay = $way
-                return "$way + $press (확인 못 함)"
+                return "$way + $doneWith (확인 못 함)"
             }
-            if (Test-ChatMessageLanded $list $before $tune.Landed) {
+            # Enter 가 먹는 데 오래 걸렸으면 글이 올라오는 것도 그만큼 늦습니다.
+            $landMs = [int][Math]::Min(20000, [Math]::Max($tune.Landed, $sinceEnter.Elapsed.TotalMilliseconds * 4))
+            if (Test-ChatMessageLanded $list $before $landMs) {
                 Set-SendWayResult $way
-                return "$way + $press"
+                return "$way + $doneWith"
             }
 
             # 여기서 다른 방법으로 다시 써 넣으면 안 됩니다.
             # 실제로는 갔는데 확인만 못 한 경우라면 같은 글이 두 번 가 버립니다.
+            $script:lateCheck[$lateKey] = @{ Message = $Message; Before = $before }
             $script:lastSendProblem = 'SEND_VERIFY_FAILED — 보낸 뒤 대화창에 글이 올라온 것을 확인하지 못했습니다.'
             return ''
         }
@@ -5092,8 +5233,8 @@ function Add-AttachmentByDialog([object]$Chat, [object]$InputBox, [string[]]$Pat
             } else {
                 [NativeKakao]::ClickControl($Chat.Handle, $icon.X, $icon.Y, $false)
             }
-            $waitFor = 3000
-            if (-not $useMouse) { $waitFor = 1200 }
+            $waitFor = 3000 * $script:slowNow
+            if (-not $useMouse) { $waitFor = 1200 * $script:slowNow }
             $dialog = Wait-FileDialog $before $waitFor
             if ($null -eq $dialog) {
                 if (-not $useMouse) { $script:toolbarClickNeedsMouse = $true }
@@ -5101,7 +5242,7 @@ function Add-AttachmentByDialog([object]$Chat, [object]$InputBox, [string[]]$Pat
                 continue
             }
             $seen = Get-VisibleWindowHandles
-            $problem = Submit-FileDialog $dialog $list 8000
+            $problem = Submit-FileDialog $dialog $list (8000 * $script:slowNow)
             if ($problem) {
                 $lastReason = $problem
                 Close-FileDialog $dialog
@@ -5228,7 +5369,8 @@ function Send-ChatAttachments([object]$Chat, [object]$InputBox, [string[]]$Paths
 
     # 여러 장이면 미리보기에서 보내는 데 시간이 더 걸립니다.
     $extra = [Math]::Min(8000, 600 * $list.Count)
-    $landWait = [Math]::Max(4000, $WaitMs + 2000 + $extra)
+    # 모자라면 이미 간 파일을 다시 보내게 되므로 넉넉히 둡니다.
+    $landWait = [Math]::Max(6000, $WaitMs + 2000 + $extra) * $script:slowNow
     if ($null -ne $preview) {
         $problem = Submit-KakaoPreview $preview ([Math]::Max(4000, $WaitMs + 2500 + $extra))
         if ($problem) {
@@ -5298,6 +5440,8 @@ $script:sendVerifyNoted = $false
 # 이번 실행에서 복사·붙여넣기가 통하지 않는 것으로 판명되었는지입니다.
 # 참이면 그 뒤로는 직접 입력부터 씁니다. 실행이 끝나면 다시 거짓으로 돌립니다.
 $script:pasteFailed = $false
+# 입력칸에 바로 누른 Enter 가 안 먹고, 창을 앞으로 가져와 누른 Enter 가 통했는지입니다.
+$script:frontEnterFirst = $false
 $script:roomRepairNote = ''
 $script:pendingSwap = ''
 $script:sendMethodLogged = ''
@@ -5360,6 +5504,8 @@ function Wait-ChatInputCleared([object]$InputBox, [int]$TimeoutMs) {
     while ((Get-Date) -lt $deadline) {
         if (-not (Test-ControlAlive $InputBox)) { return $false }
         if ([string]::IsNullOrWhiteSpace((Get-ChatInputText $InputBox))) { return $true }
+        # 오래 기다릴 수 있으므로 그동안에도 화면과 [중지] 가 움직이게 합니다.
+        [System.Windows.Forms.Application]::DoEvents()
         Start-Sleep -Milliseconds 70
     }
     return $false
@@ -5420,7 +5566,7 @@ function Get-VisibleWindowHandles {
 }
 
 function Open-RoomAtLine([object]$List, [object]$Line, [IntPtr]$MainHandle, [int]$TimeoutMs = 0) {
-    if ($TimeoutMs -le 0) { $TimeoutMs = [Math]::Max(3000, [int]$script:config.OpenTimeoutMs) }
+    if ($TimeoutMs -le 0) { $TimeoutMs = [Math]::Min(30000, [Math]::Max(3000, [int]$script:config.OpenTimeoutMs) * $script:slowNow) }
     $before = Get-VisibleWindowHandles
     $x = $List.Rect.Left + [int]($List.Width * 0.35)
     $y = $List.Rect.Top + $Line.Top + 8
@@ -5675,6 +5821,11 @@ function Invoke-ListPass([object]$Pending, [object]$Content, [int]$MaxPages,
             if ($null -eq $fresh.List) { break }
             $list = $fresh.List
             $rows = @(Get-ChatRoomRowsFromOcr (Get-OcrLines $list (Get-OcrScaleFor $list)) $list.Width)
+            if ($rows.Count -eq 0) {
+                # 느리면 목록이 아직 그려지지 않았을 수 있습니다. 한 번 더 읽어 봅니다.
+                Start-Sleep -Milliseconds (500 * $script:slowNow)
+                $rows = @(Get-ChatRoomRowsFromOcr (Get-OcrLines $list (Get-OcrScaleFor $list)) $list.Width)
+            }
             if ($rows.Count -eq 0) { break }
             $rowsSeen = $rows.Count
 
@@ -5739,6 +5890,7 @@ function Invoke-ListPass([object]$Pending, [object]$Content, [int]$MaxPages,
                 $script:lastSendProblem = 'SEND_ERROR — ' + $_.Exception.Message
             }
             finally { $script:strictTitleMatch = $false }
+            Add-SlowOutcome $ok ([string]$script:lastSendProblem)
 
             if ($ok) {
                 $Pending.Remove($openedKey)
@@ -5775,7 +5927,7 @@ function Invoke-ListPass([object]$Pending, [object]$Content, [int]$MaxPages,
         if ($null -eq $fresh.List) { break }
         $notches = [Math]::Max(3, [Math]::Min(8, $rowsSeen - 1))
         Move-ListByWheel $fresh.List 'down' $notches
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds (200 * $script:slowNow)
     }
 
     return [pscustomobject]@{
@@ -5834,6 +5986,7 @@ function Invoke-OpenWindowPass([object]$Pending, [object]$Content, [int]$Interva
             $script:lastSendProblem = 'SEND_ERROR — ' + $_.Exception.Message
         }
         finally { $script:strictTitleMatch = $false }
+        Add-SlowOutcome $ok ([string]$script:lastSendProblem)
 
         if ($ok) {
             $Pending.Remove($name)
@@ -5955,6 +6108,7 @@ function Invoke-RosterSend([string[]]$Targets, [object]$Content, [int]$MaxPages,
     $counter = [ref]0
     $rounds = [Math]::Max(1, [Math]::Min(6, $RetryCount + 1))
     $interrupted = $false
+    Reset-SlowFactor
 
     for ($round = 1; $round -le $rounds; $round++) {
         if ($pending.Count -eq 0) { break }
@@ -6029,7 +6183,7 @@ function Invoke-RosterSend([string[]]$Targets, [object]$Content, [int]$MaxPages,
         if ($exhaustive -and $pending.Count -eq $before -and $passTried -eq 0 -and $openPass.Tried -eq 0) { break }
         if ($round -lt $rounds) {
             foreach ($key in @($pending.Keys)) { Set-SendProgress ([string]$key) '재시도' ("$($round + 1)회차를 기다리는 중") }
-            Start-Sleep -Milliseconds 800
+            Start-Sleep -Milliseconds (800 * $script:slowNow)
         }
     }
     # 남은 방을 실패로 마무리합니다. 이 줄이 있어야 숫자가 맞아떨어집니다.
@@ -6933,13 +7087,16 @@ function Test-CrashDialogShape([string]$Title, [bool]$Visible, [int]$Width, [int
 }
 
 # 응답하지 않는 것이 이만큼 이어졌으면 돌아오지 않는 것으로 봅니다. 잠깐 바쁜 것은 기다립니다.
-function Test-KakaoFrozen([int]$ProcessId, [bool]$Hung, [datetime]$Now) {
+function Test-KakaoFrozen([int]$ProcessId, [bool]$Hung, [datetime]$Now, [double]$Cpu = 0) {
     if (-not $Hung) { $script:hungSeen.Remove($ProcessId); return $false }
     $row = $script:hungSeen[$ProcessId]
     # 한동안 보지 않았으면 그 사이에 돌아왔을 수 있어 처음부터 다시 셉니다.
     if ($null -eq $row -or ($Now - $row.At).TotalSeconds -gt 60) { $row = @{ Since = $Now; At = $Now }; $script:hungSeen[$ProcessId] = $row }
     $row.At = $Now
-    return (($Now - $row.Since).TotalSeconds -ge $script:HungLimitSeconds)
+    # 컴퓨터 전체가 바쁘면 카카오톡 탓이 아닐 수 있습니다. 더 오래 기다립니다.
+    $limit = $script:HungLimitSeconds
+    if ($Cpu -ge 90) { $limit = $limit * 3 }
+    return (($Now - $row.Since).TotalSeconds -ge $limit)
 }
 
 # 오류 보고 창이 떠 있거나 카카오톡이 굳었으면 그 내용을, 아니면 $null 을 돌려줍니다.
@@ -6954,7 +7111,7 @@ function Get-KakaoCrash([object[]]$Procs, [object[]]$Windows, [datetime]$Now = (
             if (($window.Title -eq '카카오톡' -or $window.Title -eq 'KakaoTalk') -and [NativeKakao]::IsWindowHung($window.Handle)) { $stuck = $true }
         }
         if ($stuck) { $hung += [int]$proc.Id }
-        if (Test-KakaoFrozen ([int]$proc.Id) $stuck $Now) { $frozen += [int]$proc.Id }
+        if (Test-KakaoFrozen ([int]$proc.Id) $stuck $Now $(if ($stuck) { [NativeKakao]::CpuBusy() } else { 0 })) { $frozen += [int]$proc.Id }
     }
     foreach ($reporter in @(Get-KakaoReporters)) {
         $boxes = @([NativeKakao]::GetWindows($reporter.Id) | Where-Object { $_.Visible -and ([NativeKakao]::IsWindowMinimized($_.Handle) -or ($_.Width -ge 200 -and $_.Height -ge 100)) })
@@ -7054,7 +7211,7 @@ function Set-LoginField([IntPtr]$Handle, [string]$Text, [bool]$Secret, [bool]$Ty
         [NativeKakao]::SetControlText($Handle, '')
         if ($way -eq 'set') { [NativeKakao]::SetControlText($Handle, $Text) }
         else { [NativeKakao]::TypeText($Handle, $Text) }
-        $until = (Get-Date).AddMilliseconds(1500)
+        $until = (Get-Date).AddMilliseconds(4000)
         while ((Get-Date) -lt $until) {
             [System.Windows.Forms.Application]::DoEvents()
             Start-Sleep -Milliseconds 80
@@ -7087,7 +7244,7 @@ function Submit-KakaoLogin([object]$State, [object]$Account, [bool]$RealKey) {
         $r = $State.PwBox.Rect
         if (-not [NativeKakao]::GetWindow($pwBox).Visible) {
             [NativeKakao]::ClickControl([IntPtr]$State.Window.Handle, [int](($r.Left + $r.Right) / 2), [int](($r.Top + $r.Bottom) / 2), $false)
-            $until = (Get-Date).AddMilliseconds(1500)
+            $until = (Get-Date).AddMilliseconds(3000)
             while (-not [NativeKakao]::GetWindow($pwBox).Visible -and (Get-Date) -lt $until) {
                 [System.Windows.Forms.Application]::DoEvents()
                 Start-Sleep -Milliseconds 50
@@ -7237,7 +7394,8 @@ function Invoke-KakaoWatchTick([datetime]$Now = (Get-Date)) {
             return
         }
         if ($w.Phase -ne 'settling') { Set-WatchPhase 'settling' $(if ($st.Hidden) { '카카오톡 창이 아직 숨어 있습니다. 로그인 화면이 뜨는지 지켜봅니다.' } else { '로그인된 것을 확인했습니다. 목록이 뜨기를 기다립니다.' }) $Now; return }
-        if ($age -lt $(if ($st.Hidden) { 20 } else { 8 })) { return }
+        # 느린 컴퓨터에서는 우리가 켠 카카오톡의 로그인 화면이 한참 뒤에 뜹니다.
+        if ($age -lt $(if (-not $st.Hidden) { 8 } elseif ($w.Acted) { 45 } else { 20 })) { return }
         if ($w.Acted -and -not (Enter-ChatListTab)) {
             # 막 로그인한 뒤에는 목록이 늦게 그려지기도 합니다. 몇 번 더 눌러 봅니다.
             $w.TabTries++
@@ -7261,7 +7419,7 @@ function Invoke-KakaoWatchTick([datetime]$Now = (Get-Date)) {
 
     if ($st.State -eq 'none') {
         if ($w.Phase -eq 'launching') {
-            if ($age -lt 45) { return }
+            if ($age -lt 75) { return }
         } elseif ($w.Phase -ne 'lost') {
             # 카카오톡이 스스로 업데이트하느라 잠깐 꺼진 것일 수 있어 조금 기다립니다.
             Set-WatchPhase 'lost' '카카오톡이 꺼져 있습니다. 잠시 뒤 다시 켭니다.' $Now
@@ -7285,16 +7443,16 @@ function Invoke-KakaoWatchTick([datetime]$Now = (Get-Date)) {
 
     if ($st.State -eq 'other') {
         if ($w.Phase -eq 'submitted') {
-            if ($age -ge 90) { Stop-KakaoWatch '로그인을 눌렀지만 끝나지 않습니다. 카카오톡에 인증 요청이 떠 있는지 확인해 주세요' $Now }
+            if ($age -ge 180) { Stop-KakaoWatch '로그인을 눌렀지만 끝나지 않습니다. 카카오톡에 인증 요청이 떠 있는지 확인해 주세요' $Now }
         } elseif ($w.Phase -ne 'launching') {
             Set-WatchPhase 'launching' '카카오톡이 뜨기를 기다립니다.' $Now
-        } elseif ($age -ge 90) { Stop-KakaoWatch '로그인 화면을 알아보지 못했습니다' $Now }
+        } elseif ($age -ge 180) { Stop-KakaoWatch '로그인 화면을 알아보지 못했습니다' $Now }
         return
     }
 
     # 여기부터 로그인 화면입니다.
     if ($w.Phase -eq 'submitted') {
-        if ($age -lt 60) { return }
+        if ($age -lt 120) { return }
         if ($w.LoginTries -ge $script:WatchMaxLogin) {
             Stop-KakaoWatch '로그인되지 않았습니다. 아이디와 비밀번호가 맞는지, 인증 요청이 떠 있는지 확인해 주세요' $Now
             return
@@ -9180,6 +9338,73 @@ if ($SelfTest) {
         }
     }
 
+    # ----- 느려진 컴퓨터 -----
+    & {
+        $keepSlow = @($script:slowNow, $script:slowBoost, $script:slowOkStreak, $script:preferredSendWay, $script:pasteFailed, $script:frontEnterFirst)
+        try {
+            foreach ($case in @(@(5, 8, 20, 1, 1), @(200, 8, 20, 1, 2), @(700, 8, 20, 1, 3), @(4000, 8, 20, 1, 4), @(5, 90, 20, 1, 2), @(5, 500, 20, 1, 4), @(5, 8, 90, 1, 2), @(5, 8, 99, 1, 3), @(5, 8, 20, 3, 3))) {
+                $got = Resolve-SlowFactor $case[0] $case[1] $case[2] $case[3]
+                if ($got -ne $case[4]) { throw "느려진 정도를 잘못 셌습니다: $($case -join '/') 인데 $got" }
+            }
+            Reset-SlowFactor
+            Add-SlowOutcome $false 'ROOM_NOT_FOUND — x'
+            if ($script:slowBoost -ne 1) { throw '방을 못 찾은 것은 느린 탓이 아닙니다' }
+            1..5 | ForEach-Object { Add-SlowOutcome $false 'SEND_VERIFY_FAILED — x' }
+            if ($script:slowBoost -ne 3) { throw '실패한 뒤 기다리는 시간을 늘리지 않았습니다' }
+            1..10 | ForEach-Object { Add-SlowOutcome $true '' }
+            if ($script:slowBoost -ne 1) { throw '잘 되는데 기다리는 시간이 돌아오지 않았습니다' }
+            $quick = Expand-SpeedTuning (Get-SpeedBase) 1
+            $slow = Expand-SpeedTuning (Get-SpeedBase) 4
+            foreach ($name in @('Foreground', 'Input', 'Cleared', 'Landed', 'PreviewEach', 'AttachWait')) {
+                if ($slow.$name -le $quick.$name) { throw "느려졌는데 $name 이(가) 늘지 않았습니다" }
+            }
+
+            # Enter 가 늦게 먹어도 같은 글을 두 번 넣지 않습니다
+            $script:probe = @{ Added = 0; States = @(); Clear = $false; Landed = $true }
+            function Get-ChatListControl([object]$Chat) { return 'list' }
+            function Get-ChatTailSignature([object]$List) { return 'sig' }
+            function Enter-ChatInputFocus([object]$Chat, [object]$InputBox) { return $true }
+            function Enter-ChatForeground([object]$Chat, [object]$InputBox) { return $false }
+            function Reset-ChatInput([object]$InputBox) { }
+            function Add-ChatMessageText([object]$Chat, [object]$InputBox, [string]$Message, [string]$Way) { $script:probe.Added++; return $true }
+            function Get-ChatInputState([object]$InputBox, [string]$Message) {
+                $first = $script:probe.States[0]
+                if (@($script:probe.States).Count -gt 1) { $script:probe.States = @($script:probe.States | Select-Object -Skip 1) }
+                return $first
+            }
+            function Wait-ChatInputCleared([object]$InputBox, [int]$TimeoutMs) { return $script:probe.Clear }
+            function Test-ChatMessageLanded([object]$List, [string]$Before, [int]$TimeoutMs) { return $script:probe.Landed }
+            function Write-RunLog([string]$Text) { }
+            $box = [pscustomobject]@{ Handle = [IntPtr]1; Rect = [pscustomobject]@{ Left = 0; Top = 0 }; Width = 10; Height = 10 }
+            foreach ($case in @(
+                @('제때 비워짐', @('그대로'), $true, $true, 1, $true),
+                @('두 번째 확인 때 비어 있음', @('그대로', '비어있음'), $false, $true, 1, $true),
+                @('마지막에야 비워짐', @('그대로', '그대로', '비어있음'), $false, $true, 1, $true),
+                @('늦게 비었지만 안 올라옴', @('그대로', '비어있음'), $false, $false, 1, $false),
+                @('누르기도 전에 비어 있음', @('비어있음'), $false, $true, 4, $false),
+                @('끝까지 그대로', @('그대로'), $false, $true, 4, $false))) {
+                $script:lateCheck = @{}
+                $script:probe.Added = 0; $script:probe.States = @($case[1]); $script:probe.Clear = $case[2]; $script:probe.Landed = $case[3]
+                $how = Send-ChatText $box $box '글' 0 $true
+                if ($script:probe.Added -ne $case[4] -or ([bool]$how) -ne $case[5]) { throw "느린 전송 [$($case[0])]: 넣기 $($script:probe.Added)번 / 결과 '$how'" }
+            }
+            # 확인만 못 하고 늦게 올라온 글은 다음 회차에 다시 보내지 않습니다. 정말 안 갔으면 다시 보냅니다.
+            foreach ($case in @(@('sig2', '글', 0, $true), @('sig', '글', 1, $false), @('sig2', '다른 글', 1, $false))) {
+                $script:lateCheck = @{ ([string]$box.Handle) = @{ Message = '글'; Before = 'sig' } }
+                $script:probe.Tail = $case[0]
+                function Get-ChatTailSignature([object]$List) { return $script:probe.Tail }
+                $script:probe.Added = 0; $script:probe.States = @('그대로'); $script:probe.Clear = $true; $script:probe.Landed = $true
+                $how = Send-ChatText $box $box $case[1] 0 $true
+                if (-not $how -or $script:probe.Added -ne $case[2] -or $script:lastSendUnverified -ne $case[3]) { throw "늦게 올라온 글 [$($case[0])/$($case[1])]: 넣기 $($script:probe.Added)번 / '$how'" }
+            }
+            $script:lateCheck = @{}
+            Write-Output '  느린 컴퓨터 OK — 기다림 늘리기, 늦게 먹은 Enter 에 두 번 보내지 않기'
+        } finally {
+            $script:slowNow = $keepSlow[0]; $script:slowBoost = $keepSlow[1]; $script:slowOkStreak = $keepSlow[2]
+            $script:preferredSendWay = $keepSlow[3]; $script:pasteFailed = $keepSlow[4]; $script:frontEnterFirst = $keepSlow[5]
+        }
+    }
+
     # ----- 계정과 자동 복구 -----
     # 진짜 카카오톡도, 이 PC 에 저장된 계정도 건드리지 않습니다.
     & {
@@ -9352,6 +9577,11 @@ if ($SelfTest) {
             }
             $script:hungSeen = @{}
             function Get-KakaoState { return [pscustomobject]@{ State = $script:fakeWatch.State; ProcessId = $script:fakeWatch.Pid; Window = $null; IdBox = $null; PwBox = $null; Hidden = $script:fakeWatch.Hidden } }
+
+            if (Test-KakaoFrozen 9 $true $at 99) { throw '컴퓨터가 바쁜데 곧바로 굳었다고 보았습니다' }
+            if (Test-KakaoFrozen 9 $true $at.AddSeconds(30) 99) { throw '컴퓨터가 바쁜데 서둘러 굳었다고 보았습니다' }
+            if (Test-KakaoFrozen 9 $true $at.AddSeconds(80) 99) { throw '컴퓨터가 바쁘면 더 기다려야 합니다' }
+            $script:hungSeen = @{}
 
             # 켜진 직후 숨은 창만 보일 때 로그인됐다고 서둘러 믿지 않습니다
             $script:watch = New-KakaoWatch
