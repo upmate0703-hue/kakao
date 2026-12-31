@@ -60,8 +60,27 @@ public static class NativeKakao {
 
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr extraData);
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc callback, IntPtr extraData);
-    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
-    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
+    // 카카오톡이 오류로 굳으면 SendMessage 는 영영 돌아오지 않습니다. 그러면 이 프로그램까지 같이 멈춥니다.
+    // 그래서 상대 창에 말을 거는 것은 모두 기다리는 시간을 정해 둡니다.
+    public static uint WaitMs = 20000;
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")] static extern IntPtr SendTimed(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint ms, out IntPtr result);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")] static extern IntPtr SendTimedText(IntPtr hWnd, uint msg, IntPtr wParam, string lParam, uint flags, uint ms, out IntPtr result);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")] static extern IntPtr SendTimedBuffer(IntPtr hWnd, uint msg, IntPtr wParam, StringBuilder lParam, uint flags, uint ms, out IntPtr result);
+    static IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam) {
+        IntPtr result;
+        return SendTimed(hWnd, msg, wParam, lParam, 0, WaitMs, out result) == IntPtr.Zero ? IntPtr.Zero : result;
+    }
+    static void SendMessageText(IntPtr hWnd, uint msg, IntPtr wParam, string lParam) {
+        IntPtr result;
+        SendTimedText(hWnd, msg, wParam, lParam, 0, WaitMs, out result);
+    }
+    // 창이 대답하는지 봅니다. 빈 메시지를 보내고 정한 시간까지만 기다립니다.
+    public static bool Responds(IntPtr hWnd, uint ms) {
+        IntPtr result;
+        return SendTimed(hWnd, 0, IntPtr.Zero, IntPtr.Zero, 2, ms, out result) != IntPtr.Zero;
+    }
+    [DllImport("user32.dll", EntryPoint = "PrintWindow")] static extern bool PrintWindowRaw(IntPtr hWnd, IntPtr hdc, uint flags);
+    public static bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags) { return Responds(hWnd, 5000) && PrintWindowRaw(hWnd, hdc, flags); }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, StringBuilder text, int count);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
@@ -75,7 +94,9 @@ public static class NativeKakao {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int command);
+    [DllImport("user32.dll", EntryPoint = "ShowWindow")] static extern bool ShowWindowRaw(IntPtr hWnd, int command);
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hWnd, int command);
+    public static bool ShowWindow(IntPtr hWnd, int command) { return Responds(hWnd, 3000) ? ShowWindowRaw(hWnd, command) : ShowWindowAsync(hWnd, command); }
     // 이 창이 놓인 화면의 배율을 알아냅니다.
     // 모니터마다 배율이 다를 수 있어, 창 기준으로 물어야 정확합니다.
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hWnd);
@@ -120,8 +141,6 @@ public static class NativeKakao {
     public static void ClickButton(IntPtr hWnd) {
         PostMessageW(hWnd, 0x00F5, IntPtr.Zero, IntPtr.Zero);
     }
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] static extern IntPtr SendMessageText(IntPtr hWnd, uint msg, IntPtr wParam, string lParam);
 
     // 입력칸에 글을 끼워 넣습니다. EM_REPLACESEL 입니다.
     // 실제로 확인해 보니 카카오톡은 이 방법으로 넣은 글도 사람이 친 것으로 인정합니다.
@@ -239,6 +258,7 @@ public static class NativeKakao {
 
     // 카카오톡은 단순 SetForegroundWindow 를 무시하는 경우가 있어 입력 스레드를 붙여 활성화합니다.
     public static bool ForceForeground(IntPtr hWnd) {
+        if (!Responds(hWnd, 3000)) { return false; }
         if (IsIconic(hWnd)) { ShowWindow(hWnd, 9); }
         IntPtr fore = GetForegroundWindow();
         if (fore == hWnd) { return true; }
@@ -311,8 +331,6 @@ public static class NativeKakao {
     // 화면 배율·해상도가 달라도 같은 자리를 정확히 누릅니다.
     // ---------------------------------------------------------------
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] static extern IntPtr SendMessageTextW(IntPtr hWnd, uint msg, IntPtr wParam, string lParam);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] static extern IntPtr SendMessageBufferW(IntPtr hWnd, uint msg, IntPtr wParam, StringBuilder lParam);
     [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr hWnd, ref POINT point);
     [DllImport("user32.dll")] static extern IntPtr RealChildWindowFromPoint(IntPtr parent, POINT point);
     [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hWnd, ref POINT point);
@@ -382,14 +400,15 @@ public static class NativeKakao {
     }
 
     public static void SetControlText(IntPtr hWnd, string text) {
-        SendMessageTextW(hWnd, WM_SETTEXT, IntPtr.Zero, text);
+        SendMessageText(hWnd, WM_SETTEXT, IntPtr.Zero, text);
     }
 
     public static string GetControlText(IntPtr hWnd) {
         int length = (int)SendMessage(hWnd, WM_GETTEXTLENGTH, IntPtr.Zero, IntPtr.Zero);
         if (length <= 0) { return string.Empty; }
         var buffer = new StringBuilder(length + 2);
-        SendMessageBufferW(hWnd, WM_GETTEXT, (IntPtr)(length + 1), buffer);
+        IntPtr copied;
+        SendTimedBuffer(hWnd, WM_GETTEXT, (IntPtr)(length + 1), buffer, 0, WaitMs, out copied);
         return buffer.ToString();
     }
 
@@ -6698,7 +6717,7 @@ $script:WatchMaxPerHour = 4
 
 function New-KakaoWatch {
     return [pscustomobject]@{
-        # idle / lost / launching / login / submitted / settling / locked / loggedout / halted
+        # idle / crashed / lost / launching / login / submitted / settling / locked / loggedout / halted
         Phase = 'idle'
         PhaseAt = [datetime]::MinValue
         LoginTries = 0
@@ -6717,9 +6736,15 @@ function New-KakaoWatch {
         Note = ''
         Resume = $null
         TabTries = 0
+        # 오류 보고 창을 닫아 본 횟수와, 오류가 난 카카오톡의 실행 번호
+        CrashTries = 0
+        CrashPids = @()
     }
 }
 $script:watch = New-KakaoWatch
+# 응답하지 않는 카카오톡을 언제부터 보았는지 (실행 번호별)
+$script:hungSeen = @{}
+$script:HungLimitSeconds = 60
 $script:kakaoLost = $false
 $script:kakaoLostCheckAt = [datetime]::MinValue
 $script:runKakaoPid = 0
@@ -6821,6 +6846,7 @@ function Test-WatchEnabled {
 }
 
 # 카카오톡 창 모양을 보고 지금 어떤 상태인지 가립니다.
+#   crashed(오류 보고 창이 뜸) / hung(굳음) 은 Get-KakaoState 가 따로 봅니다.
 #   none(꺼짐) / other(켜지는 중이거나 모르는 화면) / login(로그인 화면) / locked(잠금) / ready(로그인됨)
 # 규칙만 따로 떼어 두어야 카카오톡 없이도 시험할 수 있습니다.
 #
@@ -6882,11 +6908,107 @@ function Resolve-KakaoState([bool]$HasProcess, [object[]]$Tops) {
     return $result
 }
 
+# ----- 오류로 굳은 카카오톡 -----
+# 카카오톡은 오류가 나면 '알 수 없는 오류로 카카오톡을 종료합니다' 라는 오류 보고 창을 띄웁니다.
+# 그 창을 닫을 때까지 카카오톡은 꺼지지 않고 남아 있습니다. 실행 중인지만 보면 멀쩡한 줄 압니다.
+# 이 창은 카카오톡 폴더의 CrashReporter.exe 가 띄웁니다. 카카오톡이 직접 띄우는 판도 있을 수 있어 둘 다 봅니다.
+function Get-KakaoReporters {
+    $found = @()
+    foreach ($proc in @(Get-Process -Name CrashReporter -ErrorAction SilentlyContinue)) {
+        # 다른 프로그램도 같은 이름을 씁니다. 카카오톡 폴더의 것만 봅니다.
+        $path = ''
+        try { $path = [string]$proc.Path } catch { }
+        if ($path -match '\\Kakao(Talk)?\\') { $found += $proc }
+    }
+    return @($found)
+}
+
+# 카카오톡이 직접 띄운 오류 보고 창인지 봅니다.
+# 이름이 비슷한 채팅방을 닫으면 안 되므로, 대화 목록이 있는 창은 아닙니다.
+# 작업 표시줄에 내려가 있으면(최소화) 크기가 160x28 쯤으로 나옵니다. 그때는 크기를 따지지 않습니다.
+function Test-CrashDialogShape([string]$Title, [bool]$Visible, [int]$Width, [int]$Height, [bool]$HasList, [bool]$Minimized = $false) {
+    if (-not $Visible -or $HasList) { return $false }
+    if (-not $Minimized -and ($Width -lt 200 -or $Height -lt 100 -or $Width -gt 900 -or $Height -gt 700)) { return $false }
+    return ($Title.Trim() -match '^(오류\s?보고(\s?보내기)?|CrashReporter)$')
+}
+
+# 응답하지 않는 것이 이만큼 이어졌으면 돌아오지 않는 것으로 봅니다. 잠깐 바쁜 것은 기다립니다.
+function Test-KakaoFrozen([int]$ProcessId, [bool]$Hung, [datetime]$Now) {
+    if (-not $Hung) { $script:hungSeen.Remove($ProcessId); return $false }
+    $row = $script:hungSeen[$ProcessId]
+    # 한동안 보지 않았으면 그 사이에 돌아왔을 수 있어 처음부터 다시 셉니다.
+    if ($null -eq $row -or ($Now - $row.At).TotalSeconds -gt 60) { $row = @{ Since = $Now; At = $Now }; $script:hungSeen[$ProcessId] = $row }
+    $row.At = $Now
+    return (($Now - $row.Since).TotalSeconds -ge $script:HungLimitSeconds)
+}
+
+# 오류 보고 창이 떠 있거나 카카오톡이 굳었으면 그 내용을, 아니면 $null 을 돌려줍니다.
+# KakaoIds 는 끝내도 되는 카카오톡입니다. 어느 것인지 분명하지 않으면 비워 둡니다.
+function Get-KakaoCrash([object[]]$Procs, [object[]]$Windows, [datetime]$Now = (Get-Date)) {
+    $frozen = @()
+    $hung = @()
+    foreach ($proc in @($Procs)) {
+        $stuck = $false
+        foreach ($window in @($Windows)) {
+            if ($window.ProcessId -ne $proc.Id) { continue }
+            if (($window.Title -eq '카카오톡' -or $window.Title -eq 'KakaoTalk') -and [NativeKakao]::IsWindowHung($window.Handle)) { $stuck = $true }
+        }
+        if ($stuck) { $hung += [int]$proc.Id }
+        if (Test-KakaoFrozen ([int]$proc.Id) $stuck $Now) { $frozen += [int]$proc.Id }
+    }
+    foreach ($reporter in @(Get-KakaoReporters)) {
+        $boxes = @([NativeKakao]::GetWindows($reporter.Id) | Where-Object { $_.Visible -and ([NativeKakao]::IsWindowMinimized($_.Handle) -or ($_.Width -ge 200 -and $_.Height -ge 100)) })
+        if ($boxes.Count -eq 0) { continue }
+        # 오류가 난 뒤에 새로 켠 카카오톡은 멀쩡한 것입니다. 창만 남아 있는 것이니 건드리지 않습니다.
+        $older = @()
+        foreach ($proc in @($Procs)) {
+            $newer = $false
+            try { $newer = ($proc.StartTime -gt $reporter.StartTime) } catch { }
+            if (-not $newer) { $older += [int]$proc.Id }
+        }
+        if (@($Procs).Count -gt 0 -and $older.Count -eq 0) { continue }
+        if ($older.Count -gt 1) { $older = @($older | Where-Object { $hung -contains $_ }) }
+        return [pscustomobject]@{ Kind = 'crashed'; Boxes = $boxes; ReporterId = [int]$reporter.Id; KakaoIds = @($older) }
+    }
+    foreach ($window in @($Windows)) {
+        if ($window.Title -notmatch '오류|Crash') { continue }
+        $list = @([NativeKakao]::GetChildWindows($window.Handle) | Where-Object { $_.ClassName -like '*ListControl*' })
+        if (Test-CrashDialogShape $window.Title $window.Visible $window.Width $window.Height ($list.Count -gt 0) ([NativeKakao]::IsWindowMinimized($window.Handle))) {
+            return [pscustomobject]@{ Kind = 'crashed'; Boxes = @($window); ReporterId = 0; KakaoIds = @([int]$window.ProcessId) }
+        }
+    }
+    if ($frozen.Count -gt 0) { return [pscustomobject]@{ Kind = 'hung'; Boxes = @(); ReporterId = 0; KakaoIds = @($frozen) } }
+    return $null
+}
+
+# 카카오톡을 끝냅니다. 지금도 카카오톡인 실행 번호만 끝냅니다.
+function Stop-KakaoById([int[]]$Ids) {
+    foreach ($proc in @(Get-KakaoProcesses)) {
+        if (@($Ids) -notcontains [int]$proc.Id) { continue }
+        try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop }
+        catch { Write-RunLog "카카오톡 자동 복구: 멈춘 카카오톡을 끝내지 못했습니다. $($_.Exception.Message)" }
+    }
+}
+
+# 오류 보고 창을 닫습니다. 창의 X 를 누른 것과 같아서 보고는 보내지 않습니다.
+# 그래도 남아 있으면($Force) 그 프로그램과 굳은 카카오톡을 끝냅니다.
+function Close-KakaoCrash([object]$Crash, [bool]$Force) {
+    foreach ($box in @($Crash.Boxes)) { [NativeKakao]::CloseWindow([IntPtr]$box.Handle) }
+    if (-not $Force -and $Crash.Kind -ne 'hung') { return }
+    foreach ($reporter in @(Get-KakaoReporters)) {
+        if ([int]$reporter.Id -ne $Crash.ReporterId) { continue }
+        try { Stop-Process -Id $reporter.Id -Force -ErrorAction Stop } catch { }
+    }
+    Stop-KakaoById @($Crash.KakaoIds)
+}
+
 function Get-KakaoState {
     $procs = @(Get-KakaoProcesses)
     $tops = @()
+    $every = @()
     foreach ($proc in $procs) {
         foreach ($window in [NativeKakao]::GetWindows($proc.Id)) {
+            $every += $window
             if ($window.Title -ne '카카오톡' -and $window.Title -ne 'KakaoTalk') { continue }
             $tops += [pscustomobject]@{
                 Handle = $window.Handle; ProcessId = $window.ProcessId; Title = $window.Title
@@ -6897,6 +7019,11 @@ function Get-KakaoState {
     }
     $state = Resolve-KakaoState ($procs.Count -gt 0) $tops
     if ($state.ProcessId -eq 0 -and $procs.Count -gt 0) { $state.ProcessId = [int]$procs[0].Id }
+    # 화면 모양이 멀쩡해 보여도 오류 보고 창이 떠 있거나 굳었으면 쓸 수 없는 카카오톡입니다.
+    $crash = $null
+    try { $crash = Get-KakaoCrash $procs $every } catch { }
+    if ($null -ne $crash) { $state.State = $crash.Kind }
+    $state | Add-Member -NotePropertyName Crash -NotePropertyValue $crash -Force
     return $state
 }
 
@@ -7061,6 +7188,40 @@ function Invoke-KakaoWatchTick([datetime]$Now = (Get-Date)) {
     $st = Get-KakaoState
     $age = ($Now - $w.PhaseAt).TotalSeconds
 
+    if ($st.State -eq 'crashed' -or $st.State -eq 'hung') {
+        if ($w.Phase -eq 'halted') { return }
+        if ($w.Phase -ne 'crashed') {
+            $w.CrashTries = 0
+            $w.CrashPids = @()
+            Set-WatchPhase 'crashed' $(if ($st.State -eq 'hung') { '카카오톡이 1분 넘게 응답하지 않습니다. 끝내고 다시 켭니다.' } else { '카카오톡에 오류 보고 창이 떠 있습니다. 보고는 보내지 않고 창을 닫은 뒤 다시 켭니다.' }) $Now
+            return
+        }
+        # 직접 고르고 계실 수 있어 잠깐 기다립니다.
+        if ($age -lt 5) { return }
+        if (-not (Enter-WatchRecovery $Now)) { return }
+        if ($w.CrashTries -ge 3) { Stop-KakaoWatch '오류가 난 카카오톡을 닫지 못했습니다. 오류 보고 창과 카카오톡을 직접 닫아 주세요' $Now; return }
+        $w.CrashTries++
+        $w.CrashPids = @($st.Crash.KakaoIds)
+        Close-KakaoCrash $st.Crash ($w.CrashTries -gt 1)
+        $w.PhaseAt = $Now
+        return
+    }
+    if ($w.Phase -eq 'crashed') {
+        # 창은 닫혔는데 오류가 난 카카오톡이 아직 남아 있으면 마저 끝냅니다.
+        $left = @(Get-KakaoProcesses | Where-Object { @($w.CrashPids) -contains [int]$_.Id })
+        if ($left.Count -gt 0) {
+            if ($age -lt 5) { return }
+            if ($w.CrashTries -ge 5) { Stop-KakaoWatch '오류가 난 카카오톡을 끝내지 못했습니다. 카카오톡을 직접 닫아 주세요' $Now; return }
+            $w.CrashTries++
+            Stop-KakaoById @($w.CrashPids)
+            $w.PhaseAt = $Now
+            return
+        }
+        $w.CrashPids = @()
+        Set-WatchPhase 'lost' '오류가 난 카카오톡을 정리했습니다. 잠시 뒤 다시 켭니다.' $Now
+        return
+    }
+
     if ($st.State -eq 'ready') {
         if ($w.Phase -eq 'idle') {
             if ($w.SeenPid -ne 0 -and $w.SeenPid -ne $st.ProcessId) {
@@ -7181,8 +7342,8 @@ function Save-KakaoExePath([int]$ProcessId) {
 #   skip    : 너무 오래 기다렸습니다. 이번 회차는 건너뜁니다
 # 모르는 화면(other)은 막지 않습니다. 카카오톡 모양이 바뀌었을 때 발송이 통째로 멎으면 안 됩니다.
 function Resolve-SendGate([string]$State, [bool]$WatchOn, [string]$Phase, [double]$LateMinutes, [double]$LimitMinutes) {
-    $recovering = $WatchOn -and (@('lost', 'launching', 'login', 'submitted', 'settling') -contains $Phase)
-    if (@('none', 'login', 'locked') -notcontains $State -and -not $recovering) { return 'go' }
+    $recovering = $WatchOn -and (@('crashed', 'lost', 'launching', 'login', 'submitted', 'settling') -contains $Phase)
+    if (@('none', 'login', 'locked', 'crashed', 'hung') -notcontains $State -and -not $recovering) { return 'go' }
     if ($LateMinutes -ge $LimitMinutes) { return 'skip' }
     if ($State -eq 'locked' -or -not $WatchOn -or $Phase -eq 'halted') { return 'wait' }
     return 'recover'
@@ -7198,6 +7359,8 @@ function Get-KakaoBlockText([string]$State) {
         'none' { return '카카오톡이 꺼져 있습니다' }
         'login' { return '카카오톡이 로그인되어 있지 않습니다' }
         'locked' { return '카카오톡이 잠겨 있습니다' }
+        'crashed' { return '카카오톡에 오류 보고 창이 떠 있습니다' }
+        'hung' { return '카카오톡이 응답하지 않습니다' }
     }
     return '카카오톡이 아직 준비되지 않았습니다'
 }
@@ -7235,13 +7398,14 @@ function Test-KakaoLost([bool]$Force = $false) {
     $ids = @(Get-KakaoProcesses | ForEach-Object { [int]$_.Id })
     $alive = if ($script:runKakaoPid -gt 0) { $ids -contains $script:runKakaoPid } else { $ids.Count -gt 0 }
     if ($alive) {
-        # 켜져 있어도 로그인 화면으로 떨어졌으면 보낼 수 없습니다.
-        $dropped = $false
-        try { $dropped = ((Get-KakaoState).State -eq 'login') } catch { }
-        if (-not $dropped) { return $false }
-    }
+        # 켜져 있어도 로그인 화면으로 떨어졌거나 오류로 굳었으면 보낼 수 없습니다.
+        $seen = 'ready'
+        try { $seen = [string](Get-KakaoState).State } catch { }
+        if (@('login', 'crashed', 'hung') -notcontains $seen) { return $false }
+        $what = switch ($seen) { 'login' { '카카오톡이 로그아웃되었습니다' } 'crashed' { '카카오톡에 오류 보고 창이 떴습니다' } default { '카카오톡이 1분 넘게 응답하지 않습니다' } }
+    } else { $what = '카카오톡이 꺼졌습니다' }
     $script:kakaoLost = $true
-    Write-RunLog $(if ($alive) { 'KAKAO_LOST — 보내는 도중 카카오톡이 로그아웃되었습니다. 발송을 멈춥니다.' } else { 'KAKAO_LOST — 보내는 도중 카카오톡이 꺼졌습니다. 발송을 멈춥니다.' })
+    Write-RunLog "KAKAO_LOST — 보내는 도중 $what. 발송을 멈춥니다."
     return $true
 }
 
@@ -7340,7 +7504,7 @@ function Get-WatchStateText {
     else { $lines += '자동 복구가 켜져 있습니다.' }
     $now = switch ((Get-KakaoState).State) {
         'ready' { '로그인되어 있습니다' } 'login' { '로그인 화면입니다' } 'locked' { '잠금 화면입니다' }
-        'none' { '꺼져 있습니다' } default { '켜지는 중이거나 알아보지 못한 화면입니다' }
+        'none' { '꺼져 있습니다' } 'crashed' { '오류 보고 창이 떠 있습니다' } 'hung' { '응답하지 않습니다' } default { '켜지는 중이거나 알아보지 못한 화면입니다' }
     }
     $lines += "지금 카카오톡: $now"
     if ($w.Note) { $lines += "마지막 알림: $($w.Note)" }
@@ -9136,6 +9300,59 @@ if ($SelfTest) {
             Step 3600
             if ($script:fakeWatch.Launch -ne 3 -or $script:watch.Phase -ne 'halted') { throw "켜기를 세 번에서 멈춰야 하는데 $($script:fakeWatch.Launch)번 켰습니다" }
 
+            # 오류 보고 창: 닫고, 남은 카카오톡을 끝내고, 다시 켜서 로그인합니다
+            $script:fakeProcs = @(500)
+            $script:fakeWatch.Closed = 0; $script:fakeWatch.Forced = 0; $script:fakeWatch.Killed = 0; $script:fakeWatch.Kind = 'crashed'; $script:fakeWatch.Stubborn = $false
+            function Get-KakaoProcesses { return @($script:fakeProcs | ForEach-Object { [pscustomobject]@{ Id = $_ } }) }
+            function Get-KakaoState {
+                return [pscustomobject]@{ State = $script:fakeWatch.State; ProcessId = $script:fakeWatch.Pid; Window = $null; IdBox = $null; PwBox = $null; Hidden = $false
+                    Crash = [pscustomobject]@{ Kind = $script:fakeWatch.State; Boxes = @(); ReporterId = 0; KakaoIds = @(500) } }
+            }
+            function Close-KakaoCrash([object]$Crash, [bool]$Force) {
+                $script:fakeWatch.Closed++
+                if ($Force) { $script:fakeWatch.Forced++ }
+                if (-not $script:fakeWatch.Stubborn) { $script:fakeWatch.State = 'other' }
+            }
+            function Stop-KakaoById([int[]]$Ids) { $script:fakeWatch.Killed++; $script:fakeProcs = @(); $script:fakeWatch.State = 'none' }
+            foreach ($kind in @('crashed', 'hung')) {
+                $script:watch = New-KakaoWatch
+                $script:watch.SeenPid = 500
+                $script:fakeProcs = @(500)
+                $script:fakeWatch.State = $kind; $script:fakeWatch.Pid = 500; $script:fakeWatch.Launch = 0; $script:fakeWatch.Login = 0
+                $script:fakeWatch.Closed = 0; $script:fakeWatch.Killed = 0
+                Step 3
+                if ($script:fakeWatch.Closed -ne 0) { throw '오류 보고 창을 보자마자 닫았습니다' }
+                Step 36
+                if ($script:fakeWatch.Closed -ne 1 -or $script:fakeWatch.Killed -ne 1 -or $script:fakeWatch.Launch -ne 1) {
+                    throw "$kind 정리가 다릅니다: 닫기 $($script:fakeWatch.Closed) / 끝내기 $($script:fakeWatch.Killed) / 켜기 $($script:fakeWatch.Launch)"
+                }
+                $script:fakeWatch.State = 'login'; $script:fakeWatch.Pid = 501
+                Step 15
+                if ($script:fakeWatch.Login -ne 1) { throw '오류를 정리한 뒤 로그인하지 않았습니다' }
+            }
+            # 끝내 안 닫히면 세 번에서 멈춥니다
+            $script:watch = New-KakaoWatch
+            $script:fakeProcs = @(500)
+            $script:fakeWatch.State = 'crashed'; $script:fakeWatch.Stubborn = $true; $script:fakeWatch.Closed = 0; $script:fakeWatch.Forced = 0
+            Step 600
+            if ($script:fakeWatch.Closed -ne 3 -or $script:fakeWatch.Forced -ne 2 -or $script:watch.Phase -ne 'halted') { throw "안 닫히는 오류 창에서 멈추지 않았습니다: $($script:fakeWatch.Closed) / $($script:watch.Phase)" }
+
+            # 창 모양: 비슷한 이름의 채팅방은 건드리지 않습니다
+            foreach ($case in @(@('오류보고 보내기', $true, 368, 274, $false, $true), @('오류 보고', $true, 368, 274, $false, $true), @('CrashReporter', $true, 368, 274, $false, $true),
+                @('오류보고 보내기', $true, 380, 640, $true, $false), @('오류보고 단톡방', $true, 380, 640, $false, $false), @('오류보고 보내기', $false, 368, 274, $false, $false), @('카카오톡', $true, 390, 640, $false, $false))) {
+                if ((Test-CrashDialogShape $case[0] $case[1] $case[2] $case[3] $case[4]) -ne $case[5]) { throw "오류 보고 창을 잘못 가렸습니다: $($case[0])" }
+            }
+            if (-not (Test-CrashDialogShape '오류보고 보내기' $true 160 28 $false $true)) { throw '작업 표시줄에 내려가 있는 오류 보고 창을 놓쳤습니다' }
+            if (Test-CrashDialogShape '오류보고 보내기' $true 160 28 $true $true) { throw '작업 표시줄에 내려가 있는 채팅방을 오류 보고 창으로 보았습니다' }
+            # 응답 없음: 1분이 이어져야 하고, 한 번이라도 돌아오면 처음부터 셉니다
+            $script:hungSeen = @{}
+            $at = Get-Date
+            foreach ($case in @(@(0, $true, $false), @(30, $true, $false), @(59, $true, $false), @(60, $true, $true), @(63, $false, $false), @(66, $true, $false), @(200, $true, $false), @(230, $true, $false), @(260, $true, $true))) {
+                if ((Test-KakaoFrozen 9 $case[1] $at.AddSeconds($case[0])) -ne $case[2]) { throw "응답 없음을 잘못 셌습니다: $($case[0])초" }
+            }
+            $script:hungSeen = @{}
+            function Get-KakaoState { return [pscustomobject]@{ State = $script:fakeWatch.State; ProcessId = $script:fakeWatch.Pid; Window = $null; IdBox = $null; PwBox = $null; Hidden = $script:fakeWatch.Hidden } }
+
             # 켜진 직후 숨은 창만 보일 때 로그인됐다고 서둘러 믿지 않습니다
             $script:watch = New-KakaoWatch
             $script:fakeWatch.State = 'ready'; $script:fakeWatch.Hidden = $true; $script:fakeWatch.Pid = 400; $script:fakeWatch.Login = 0
@@ -9148,6 +9365,7 @@ if ($SelfTest) {
             # 보내기 직전의 상태 확인
             foreach ($case in @(
                 @('ready', $true, 'idle', 0, 'go'), @('ready', $false, 'idle', 99, 'go'), @('other', $true, 'idle', 0, 'go'),
+                @('crashed', $true, 'idle', 0, 'recover'), @('hung', $true, 'idle', 0, 'recover'), @('crashed', $false, 'idle', 0, 'wait'), @('crashed', $true, 'halted', 0, 'wait'), @('other', $true, 'crashed', 0, 'recover'),
                 @('ready', $true, 'settling', 0, 'recover'), @('login', $true, 'loggedout', 0, 'recover'), @('none', $true, 'idle', 0, 'recover'),
                 @('login', $true, 'halted', 0, 'wait'), @('login', $false, 'idle', 0, 'wait'), @('locked', $true, 'locked', 0, 'wait'),
                 @('login', $true, 'halted', 30, 'skip'), @('none', $true, 'launching', 31, 'skip'))) {
@@ -9179,8 +9397,12 @@ if ($SelfTest) {
             if (Test-KakaoLost $true) { throw '멀쩡한데 꺼졌다고 보았습니다' }
             $script:fakeWatch.State = 'login'
             if (-not (Test-KakaoLost $true)) { throw '보내는 도중 로그아웃된 것을 알아채지 못했습니다' }
+            foreach ($kind in @('crashed', 'hung')) {
+                $script:kakaoLost = $false; $script:fakeWatch.State = $kind
+                if (-not (Test-KakaoLost $true)) { throw "보내는 도중 오류가 난 것을 알아채지 못했습니다: $kind" }
+            }
             if ((@($script:watch.Resume.Rooms) -join ',') -ne '남은 방') { throw "이어서 보낼 방이 틀렸습니다: $(@($script:watch.Resume.Rooms) -join ',')" }
-            Write-Output '  자동 복구 OK — 켜기·로그인 제한, 로그아웃 존중, 중복 방지'
+            Write-Output '  자동 복구 OK — 켜기·로그인 제한, 로그아웃 존중, 중복 방지, 오류 보고 창 정리'
         } finally {
             if (Test-Path -LiteralPath $script:AccountsPath) { Remove-Item -LiteralPath $script:AccountsPath -Force }
             $script:AccountsPath = $keepPath
@@ -14248,9 +14470,12 @@ function Show-SplashScreen {
     Start-Sleep -Milliseconds 200
     $instances = @(Get-KakaoMainWindows)
     # 로그인 전에도 숨은 메인 창이 있어, 창만 세면 로그인된 줄 압니다.
-    $atLogin = $false
-    try { $atLogin = ((Get-KakaoState).State -eq 'login') } catch { }
-    if ($atLogin) {
+    $seenState = ''
+    try { $seenState = [string](Get-KakaoState).State } catch { }
+    if ($seenState -eq 'crashed' -or $seenState -eq 'hung') {
+        $instances = @()
+        & $setStep 'kakao' '실패' "$(Get-KakaoBlockText $seenState). 카카오톡이 다시 켜지면 저절로 확인합니다."
+    } elseif ($seenState -eq 'login') {
         $instances = @()
         & $setStep 'kakao' '실패' '로그인 화면입니다. 로그인되면 저절로 다시 확인합니다.'
     } elseif ($instances.Count -eq 0) {
@@ -14263,7 +14488,7 @@ function Show-SplashScreen {
     & $setStep 'instance' '진행' ''
     Start-Sleep -Milliseconds 150
     if ($instances.Count -eq 0) {
-        & $setStep 'instance' '실패' $(if ($atLogin) { '로그인을 기다립니다.' } else { '카카오톡을 먼저 실행해 주세요.' })
+        & $setStep 'instance' '실패' $(if ($seenState -eq 'login') { '로그인을 기다립니다.' } elseif ($seenState -eq 'crashed' -or $seenState -eq 'hung') { '카카오톡이 다시 켜지기를 기다립니다.' } else { '카카오톡을 먼저 실행해 주세요.' })
     } else {
         if ($instances.Count -gt 1) {
             $names = @($instances | ForEach-Object { Get-KakaoInstanceLabel $_ })
