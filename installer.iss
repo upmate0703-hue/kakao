@@ -60,6 +60,10 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app
 Filename: "{app}\필수요소 확인.cmd"; Description: "필수 요소 확인하기 (한국어 문자 인식 등)"; WorkingDir: "{app}"; Flags: postinstall skipifsilent unchecked
 Filename: "{app}\{#AppExe}"; Description: "지금 실행하기"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
 
+[Registry]
+; 이어서 하기로 올려 둔 시작 프로그램 항목이 남아 있으면 지울 때 함께 지웁니다.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "KakaoSenderResume"; Flags: dontcreatekey uninsdeletevalue
+
 [UninstallDelete]
 ; 지울 때 설정과 기록도 함께 지웁니다. 남겨 두면 다음 설치에 그대로 딸려옵니다.
 Type: filesandordirs; Name: "{app}\logs"
@@ -67,4 +71,6 @@ Type: filesandordirs; Name: "{app}\backup"
 Type: files; Name: "{app}\config.json"
 Type: files; Name: "{app}\accounts.json"
 Type: files; Name: "{app}\progress.json"
+Type: files; Name: "{app}\resume.json"
+Type: files; Name: "{app}\reboots.txt"
 Type: dirifempty; Name: "{app}"

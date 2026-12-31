@@ -2,6 +2,8 @@
     [switch]$SelfTest,
     [switch]$UiSmokeTest,
     [switch]$NoUpdateCheck,
+    # 컴퓨터가 다시 켜지면서 저절로 실행된 것입니다.
+    [switch]$AutoStart,
     [switch]$ScanTest,
     [switch]$ScanExact,
     [switch]$OpenTest,
@@ -119,6 +121,87 @@ public static class NativeKakao {
     // 창이 응답하지 않는 상태인지 봅니다. 카카오톡이 잠깐 먹통일 때 바로 실패로 몰지 않기 위해서입니다.
     [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr hWnd);
     public static bool IsWindowHung(IntPtr hWnd) { try { return IsHungAppWindow(hWnd); } catch { return false; } }
+
+    // ----- 이 프로그램까지 멈췄을 때를 지켜봅니다 -----
+    // 화면을 맡은 쪽이 멈추면 파워셸 코드는 한 줄도 돌지 못합니다. 그래서 따로 도는 쪽에서 봅니다.
+    // 화면 시계(SetTimer)와 창을 찾아보는 일이 모두 멎어 있으면 멈춘 것입니다.
+    delegate void GuardTick(IntPtr hWnd, uint msg, UIntPtr id, uint time);
+    [DllImport("user32.dll")] static extern UIntPtr SetTimer(IntPtr hWnd, UIntPtr id, uint ms, GuardTick tick);
+    static GuardTick guardTick; static System.Threading.Thread guardThread;
+    static volatile int beats;
+    public static volatile bool GuardKill, GuardRestart;
+    public static volatile int GuardKilled, GuardAsked;
+    public static int GuardStepMs = 5000, GuardKillAfter = 180, GuardRestartAfter = 600;
+    public static string KakaoName = "KakaoTalk", KakaoOnlyPath = "", ShutdownExe = "", RestartLog = "";
+    public const int RestartMax = 2, RestartHours = 6;
+    public static void Beat() { unchecked { beats++; } }
+    public static void StartGuard() {
+        if (guardThread != null) { return; }
+        guardTick = delegate { Beat(); };
+        SetTimer(IntPtr.Zero, UIntPtr.Zero, 1000, guardTick);
+        guardThread = new System.Threading.Thread(GuardLoop);
+        guardThread.IsBackground = true;
+        guardThread.Start();
+    }
+    static void GuardLoop() {
+        int seen = beats; double still = 0; int killed = 0; bool asked = false;
+        while (true) {
+            // 잠든 시간은 세지 않도록 시계가 아니라 돈 횟수로 셉니다.
+            System.Threading.Thread.Sleep(GuardStepMs);
+            try {
+                if (seen != beats) {
+                    seen = beats; still = 0; killed = 0;
+                    if (asked) { asked = false; RunShutdown("/a"); }
+                    continue;
+                }
+                still += GuardStepMs / 1000.0;
+                // 먼저 굳은 카카오톡을 끝냅니다. 그것을 기다리느라 멈춘 것이면 이것으로 풀립니다.
+                if (GuardKill && killed == 0 && still >= GuardKillAfter) { killed = 1; KillKakao(true); seen = beats; }
+                if (GuardKill && killed == 1 && still >= GuardKillAfter * 2) { killed = 2; KillKakao(false); seen = beats; }
+                // 카카오톡을 찾느라 우리가 센 것은 빼야 합니다. 넣으면 살아난 줄 압니다.
+                if (GuardRestart && !asked && still >= GuardRestartAfter && RecentRestarts() < RestartMax) {
+                    asked = true;
+                    if (Restart(60) == 0) { GuardAsked++; }
+                }
+            } catch { }
+        }
+    }
+    static void KillKakao(bool onlyHung) {
+        foreach (var p in System.Diagnostics.Process.GetProcessesByName(KakaoName)) {
+            try {
+                if (KakaoOnlyPath != "" && !string.Equals(p.MainModule.FileName, KakaoOnlyPath, StringComparison.OrdinalIgnoreCase)) { continue; }
+                bool hung = false;
+                foreach (var w in GetWindows(p.Id)) { if (w.Visible && IsWindowHung(w.Handle)) { hung = true; } }
+                if (hung || !onlyHung) { p.Kill(); GuardKilled++; }
+            } catch { }
+        }
+    }
+    // 최근 몇 시간 안에 이 프로그램이 컴퓨터를 다시 시작한 횟수입니다. 끝없이 되풀이하지 않으려고 봅니다.
+    public static int RecentRestarts() {
+        int count = 0;
+        try {
+            if (!System.IO.File.Exists(RestartLog)) { return 0; }
+            foreach (string line in System.IO.File.ReadAllLines(RestartLog)) {
+                DateTime at;
+                if (DateTime.TryParseExact(line.Trim(), "yyyy-MM-dd HH:mm:ss", null, System.Globalization.DateTimeStyles.None, out at) && (DateTime.Now - at).TotalHours < RestartHours) { count++; }
+            }
+        } catch { }
+        return count;
+    }
+    static int RunShutdown(string args) {
+        if (ShutdownExe == "") { return -1; }
+        var info = new System.Diagnostics.ProcessStartInfo(ShutdownExe, args);
+        info.UseShellExecute = false; info.CreateNoWindow = true;
+        using (var p = System.Diagnostics.Process.Start(info)) { return p.WaitForExit(15000) ? p.ExitCode : -2; }
+    }
+    // 컴퓨터를 다시 시작하라고 윈도우에 맡깁니다. 0 이면 받아들여진 것입니다.
+    public static int Restart(int seconds) {
+        int code = RunShutdown("/r /f /t " + seconds + " /c \"카카오 발송기: 멈춘 것을 풀려고 컴퓨터를 다시 시작합니다.\"");
+        if (code == 0) { try { System.IO.File.AppendAllText(RestartLog, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + Environment.NewLine); } catch { } }
+        return code;
+    }
+    [DllImport("kernel32.dll")] static extern ulong GetTickCount64();
+    public static DateTime BootedAt() { return DateTime.Now.AddMilliseconds(-(double)GetTickCount64()); }
     // 작업 표시줄이 이 프로그램을 별개의 프로그램으로 보게 합니다.
     // 이것을 안 하면 스크립트로 실행할 때 파워셸 아이콘으로 묶여 버립니다.
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern int SetCurrentProcessExplicitAppUserModelID(string appID);
@@ -235,6 +318,7 @@ public static class NativeKakao {
     }
 
     public static List<WindowInfo> GetWindows(int processId) {
+        Beat();
         var result = new List<WindowInfo>();
         EnumWindows(delegate(IntPtr hWnd, IntPtr ignored) {
             uint pid;
@@ -925,6 +1009,9 @@ function New-DefaultConfig {
         # 계정과 비밀번호는 여기가 아니라 accounts.json 에 암호화해 둡니다.
         KakaoWatchEnabled = $false
         KakaoAutoResume = $true
+        # 카카오톡을 다시 켜도 안 되면 컴퓨터를 다시 시작할지 정합니다.
+        # 저장하지 않은 다른 작업이 사라질 수 있어 직접 켜신 때만 합니다.
+        RebootEnabled = $false
         KakaoExePath = ''
         Calibration = [pscustomobject]@{
             SearchIconOffset = 0
@@ -3187,17 +3274,25 @@ function Update-SlowFactor([object]$Window) {
 # 시간이 모자라 실패한 것 같으면 다음 방부터 더 넉넉히 기다립니다. 다섯 번 잘 되면 한 단계 내립니다.
 function Add-SlowOutcome([bool]$Ok, [string]$Why) {
     if ($Ok) {
+        $script:stuckStreak = 0
         $script:slowOkStreak++
         if ($script:slowOkStreak -ge 5 -and $script:slowBoost -gt 1) { $script:slowBoost--; $script:slowOkStreak = 0 }
         return
     }
     $script:slowOkStreak = 0
+    # 글이 나가지 않은 것이 분명한 실패만 셉니다.
+    if ($Why -match 'ROOM_OPEN_FAILED|INPUT_FAILED|SEND_ACTION_FAILED|NOT_RESPONDING') { $script:stuckStreak++ }
     if ($Why -match 'ROOM_OPEN_FAILED|INPUT_FAILED|SEND_ACTION_FAILED|SEND_VERIFY_FAILED|NOT_RESPONDING|ATTACH_FAILED') {
         $script:slowBoost = [Math]::Min(3, $script:slowBoost + 1)
     }
 }
 
-function Reset-SlowFactor { $script:slowNow = 1; $script:slowBoost = 1; $script:slowOkStreak = 0; $script:lateCheck = @{} }
+# 잇따라 막힌 횟수와, 그 때문에 카카오톡을 마지막으로 다시 켠 때입니다.
+$script:stuckStreak = 0
+$script:stuckKillAt = [datetime]::MinValue
+$script:StuckLimit = 5
+
+function Reset-SlowFactor { $script:stuckStreak = 0; $script:slowNow = 1; $script:slowBoost = 1; $script:slowOkStreak = 0; $script:lateCheck = @{} }
 
 # 성능 모드의 값에 느려진 정도를 곱합니다.
 # Cleared 와 Landed 는 모자라면 같은 글을 다시 보내게 되므로 빠를 때도 넉넉히 둡니다.
@@ -5694,6 +5789,7 @@ function Save-RunProgress([object]$Content) {
         Set-Content -LiteralPath $temp -Value $json -Encoding UTF8 -ErrorAction Stop
         Move-Item -LiteralPath $temp -Destination $script:ProgressPath -Force -ErrorAction Stop
     } catch { }
+    Sync-BootJob
 }
 
 function Import-RunProgress {
@@ -6716,6 +6812,7 @@ function Invoke-Broadcast([string[]]$Targets = $null, [bool]$Resume = $false) {
     $script:pasteFailed = $false
     $script:runClock = [System.Diagnostics.Stopwatch]::StartNew()
     Save-RunProgress $content
+    Sync-BootJob $true
 
     # 어떤 환경인지 남겨 둡니다. PC 마다 결과가 다를 때 짚어 보기 위해서입니다.
     Write-EnvironmentLog $mainWindow
@@ -6892,6 +6989,8 @@ function New-KakaoWatch {
         TabTries = 0
         # 오류 보고 창을 닫아 본 횟수와, 오류가 난 카카오톡의 실행 번호
         CrashTries = 0
+        # 창은 멀쩡해 보여도 보내기가 잇따라 막혀 끝내기로 한 카카오톡의 실행 번호
+        KillPid = 0
         CrashPids = @()
     }
 }
@@ -7142,8 +7241,18 @@ function Get-KakaoCrash([object[]]$Procs, [object[]]$Windows, [datetime]$Now = (
 function Stop-KakaoById([int[]]$Ids) {
     foreach ($proc in @(Get-KakaoProcesses)) {
         if (@($Ids) -notcontains [int]$proc.Id) { continue }
-        try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop }
-        catch { Write-RunLog "카카오톡 자동 복구: 멈춘 카카오톡을 끝내지 못했습니다. $($_.Exception.Message)" }
+        $why = ''
+        try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop; [void]$proc.WaitForExit(3000) } catch { $why = $_.Exception.Message }
+        $gone = $false
+        try { $gone = [bool]$proc.HasExited } catch { }
+        if ($gone) { continue }
+        # 딸린 프로그램이 붙잡고 있으면 한꺼번에 끝내야 꺼집니다.
+        try {
+            $kill = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\taskkill.exe') -ArgumentList "/F /T /PID $($proc.Id)" -WindowStyle Hidden -PassThru -ErrorAction Stop
+            [void]$kill.WaitForExit(5000)
+            $gone = [bool]$proc.WaitForExit(2000)
+        } catch { if (-not $why) { $why = $_.Exception.Message } }
+        if (-not $gone) { Write-RunLog "카카오톡 자동 복구: 멈춘 카카오톡을 끝내지 못했습니다. $why" }
     }
 }
 
@@ -7308,7 +7417,10 @@ function Set-WatchPhase([string]$Phase, [string]$Note, [datetime]$Now) {
     if ($Note) { Write-RunLog "카카오톡 자동 복구: $Note" }
 }
 
-function Stop-KakaoWatch([string]$Why, [datetime]$Now) {
+# CanReboot 은 카카오톡을 다시 켜는 것으로는 풀리지 않는 고장일 때만 참입니다.
+# 비밀번호가 틀렸거나 인증을 기다리는 것은 컴퓨터를 다시 켜도 그대로입니다.
+function Stop-KakaoWatch([string]$Why, [datetime]$Now, [bool]$CanReboot = $false) {
+    if ($CanReboot) { $script:rebootWhy = $Why }
     $script:watch.Manual = $false
     $script:watch.ForSend = $false
     Set-WatchPhase 'halted' "$Why (자동 복구를 멈췄습니다. 직접 로그인하시거나 [계정 관리] 에서 [지금 로그인] 을 눌러 주세요.)" $Now
@@ -7320,7 +7432,7 @@ function Enter-WatchRecovery([datetime]$Now) {
     if ($w.Acted) { return $true }
     $w.History = @(@($w.History) | Where-Object { ($Now - $_).TotalMinutes -lt 60 })
     if (-not $w.Manual -and @($w.History).Count -ge $script:WatchMaxPerHour) {
-        Stop-KakaoWatch "한 시간에 $($script:WatchMaxPerHour)번 넘게 꺼졌습니다" $Now
+        Stop-KakaoWatch "한 시간에 $($script:WatchMaxPerHour)번 넘게 꺼졌습니다" $Now $true
         return $false
     }
     $w.History = @(@($w.History) + $Now)
@@ -7344,19 +7456,26 @@ function Invoke-KakaoWatchTick([datetime]$Now = (Get-Date)) {
     }
     $st = Get-KakaoState
     $age = ($Now - $w.PhaseAt).TotalSeconds
+    if ($w.KillPid -gt 0) {
+        if (@(Get-KakaoProcesses | Where-Object { [int]$_.Id -eq $w.KillPid }).Count -eq 0) { $w.KillPid = 0 }
+        elseif ($st.State -ne 'crashed') {
+            $st.State = 'hung'
+            $st.Crash = [pscustomobject]@{ Kind = 'hung'; Boxes = @(); ReporterId = 0; KakaoIds = @([int]$w.KillPid) }
+        }
+    }
 
     if ($st.State -eq 'crashed' -or $st.State -eq 'hung') {
         if ($w.Phase -eq 'halted') { return }
         if ($w.Phase -ne 'crashed') {
             $w.CrashTries = 0
             $w.CrashPids = @()
-            Set-WatchPhase 'crashed' $(if ($st.State -eq 'hung') { '카카오톡이 1분 넘게 응답하지 않습니다. 끝내고 다시 켭니다.' } else { '카카오톡에 오류 보고 창이 떠 있습니다. 보고는 보내지 않고 창을 닫은 뒤 다시 켭니다.' }) $Now
+            Set-WatchPhase 'crashed' $(if ($w.KillPid -gt 0) { '카카오톡이 먹통입니다. 강제로 끝내고 다시 켭니다.' } elseif ($st.State -eq 'hung') { '카카오톡이 1분 넘게 응답하지 않습니다. 강제로 끝내고 다시 켭니다.' } else { '카카오톡에 오류 보고 창이 떠 있습니다. 보고는 보내지 않고 창을 닫은 뒤 다시 켭니다.' }) $Now
             return
         }
         # 직접 고르고 계실 수 있어 잠깐 기다립니다.
         if ($age -lt 5) { return }
         if (-not (Enter-WatchRecovery $Now)) { return }
-        if ($w.CrashTries -ge 3) { Stop-KakaoWatch '오류가 난 카카오톡을 닫지 못했습니다. 오류 보고 창과 카카오톡을 직접 닫아 주세요' $Now; return }
+        if ($w.CrashTries -ge 3) { Stop-KakaoWatch '오류가 난 카카오톡을 닫지 못했습니다. 오류 보고 창과 카카오톡을 직접 닫아 주세요' $Now $true; return }
         $w.CrashTries++
         $w.CrashPids = @($st.Crash.KakaoIds)
         Close-KakaoCrash $st.Crash ($w.CrashTries -gt 1)
@@ -7368,7 +7487,7 @@ function Invoke-KakaoWatchTick([datetime]$Now = (Get-Date)) {
         $left = @(Get-KakaoProcesses | Where-Object { @($w.CrashPids) -contains [int]$_.Id })
         if ($left.Count -gt 0) {
             if ($age -lt 5) { return }
-            if ($w.CrashTries -ge 5) { Stop-KakaoWatch '오류가 난 카카오톡을 끝내지 못했습니다. 카카오톡을 직접 닫아 주세요' $Now; return }
+            if ($w.CrashTries -ge 5) { Stop-KakaoWatch '오류가 난 카카오톡을 끝내지 못했습니다. 카카오톡을 직접 닫아 주세요' $Now $true; return }
             $w.CrashTries++
             Stop-KakaoById @($w.CrashPids)
             $w.PhaseAt = $Now
@@ -7426,7 +7545,7 @@ function Invoke-KakaoWatchTick([datetime]$Now = (Get-Date)) {
             return
         } elseif ($age -lt 10) { return }
         if (-not (Enter-WatchRecovery $Now)) { return }
-        if ($w.LaunchTries -ge 3) { Stop-KakaoWatch '카카오톡을 세 번 켰지만 다시 꺼지거나 켜지지 않았습니다' $Now; return }
+        if ($w.LaunchTries -ge 3) { Stop-KakaoWatch '카카오톡을 세 번 켰지만 다시 꺼지거나 켜지지 않았습니다' $Now $true; return }
         $w.LaunchTries++
         if (-not (Start-KakaoTalk)) { Stop-KakaoWatch '카카오톡 실행 파일을 찾지 못했거나 켜지 못했습니다' $Now; return }
         Set-WatchPhase 'launching' '카카오톡을 켰습니다.' $Now
@@ -7446,7 +7565,7 @@ function Invoke-KakaoWatchTick([datetime]$Now = (Get-Date)) {
             if ($age -ge 180) { Stop-KakaoWatch '로그인을 눌렀지만 끝나지 않습니다. 카카오톡에 인증 요청이 떠 있는지 확인해 주세요' $Now }
         } elseif ($w.Phase -ne 'launching') {
             Set-WatchPhase 'launching' '카카오톡이 뜨기를 기다립니다.' $Now
-        } elseif ($age -ge 180) { Stop-KakaoWatch '로그인 화면을 알아보지 못했습니다' $Now }
+        } elseif ($age -ge 180) { Stop-KakaoWatch '로그인 화면을 알아보지 못했습니다' $Now $true }
         return
     }
 
@@ -7559,8 +7678,16 @@ function Test-KakaoLost([bool]$Force = $false) {
         # 켜져 있어도 로그인 화면으로 떨어졌거나 오류로 굳었으면 보낼 수 없습니다.
         $seen = 'ready'
         try { $seen = [string](Get-KakaoState).State } catch { }
-        if (@('login', 'crashed', 'hung') -notcontains $seen) { return $false }
-        $what = switch ($seen) { 'login' { '카카오톡이 로그아웃되었습니다' } 'crashed' { '카카오톡에 오류 보고 창이 떴습니다' } default { '카카오톡이 1분 넘게 응답하지 않습니다' } }
+        # 창은 대답하는데 아무것도 되지 않는 먹통도 있습니다. 한 시간에 한 번만 다시 켭니다.
+        # 보내던 방을 '갔는지 모름' 으로 잘못 적지 않도록, 방과 방 사이에서만 봅니다.
+        if ($seen -eq 'ready' -and -not $Force -and $script:runKakaoPid -gt 0 -and $script:stuckStreak -ge $script:StuckLimit -and ($now - $script:stuckKillAt).TotalMinutes -ge 60) {
+            $script:stuckKillAt = $now
+            $script:stuckStreak = 0
+            $script:watch.KillPid = $script:runKakaoPid
+            $seen = 'stuck'
+        }
+        if (@('login', 'crashed', 'hung', 'stuck') -notcontains $seen) { return $false }
+        $what = switch ($seen) { 'login' { '카카오톡이 로그아웃되었습니다' } 'crashed' { '카카오톡에 오류 보고 창이 떴습니다' } 'stuck' { "보내기가 $($script:StuckLimit)번 잇따라 막혔습니다. 카카오톡을 강제로 끝내고 다시 켭니다" } default { '카카오톡이 1분 넘게 응답하지 않습니다' } }
     } else { $what = '카카오톡이 꺼졌습니다' }
     $script:kakaoLost = $true
     Write-RunLog "KAKAO_LOST — 보내는 도중 $what. 발송을 멈춥니다."
@@ -7585,7 +7712,13 @@ function Reset-KakaoLost {
 # 글이나 파일을 넣던 바로 그때 꺼진 방을 적어 둡니다.
 # 갔는지 안 갔는지 알 수 없으므로 자동으로 다시 보내지 않습니다.
 function Watch-SendProgress([string]$Room, [string]$Status) {
-    if ($Status -eq '파일 첨부 중' -or $Status -eq '메시지 전송 중') { $script:sendingRoom = $Room; return }
+    if ($Status -eq '파일 첨부 중' -or $Status -eq '메시지 전송 중') {
+        $isNew = ($script:sendingRoom -cne $Room)
+        $script:sendingRoom = $Room
+        # 바로 이때 컴퓨터가 꺼지면 갔는지 알 수 없습니다. 보내기 전에 적어 둡니다.
+        if ($isNew) { Sync-BootJob $true }
+        return
+    }
     if ($script:sendingRoom -cne $Room -or ($Status -ne '발송 완료' -and $Status -ne '재시도')) { return }
     $script:sendingRoom = ''
     if (-not (Test-KakaoLost $true)) { return }
@@ -7653,6 +7786,297 @@ function Resume-KakaoBroadcast([datetime]$Now) {
     Start-ResumedBroadcast $job
 }
 
+# ---------------------------------------------------------------------------
+# 컴퓨터를 다시 시작하고 이어서 하기
+# ---------------------------------------------------------------------------
+# 카카오톡을 강제로 끝내고 다시 켜도 안 되면 컴퓨터를 다시 시작합니다. 직접 켜 두신 때만 합니다.
+#
+# 다시 켜진 컴퓨터는 아무것도 기억하지 못하므로, 예약이 걸려 있는 동안 무엇을 하던 중인지
+# resume.json 에 적어 두고 윈도우 시작 프로그램에 이 프로그램을 올려 둡니다.
+# 예약을 끄거나 프로그램을 닫으면 둘 다 지웁니다. 평소에 켤 때는 저절로 실행되지 않습니다.
+# 전원을 직접 껐다 켜신 경우에도 같은 방법으로 이어집니다.
+#
+# 지키는 것:
+#   · 다시 시작하기 전에 60초 동안 묻습니다. [취소] 를 누르면 하지 않습니다.
+#   · 6시간에 두 번까지만 다시 시작합니다.
+#   · 꺼지던 순간에 보내던 방은 다시 보내지 않습니다. 이미 갔을 수 있습니다.
+#   · 멈춘 지 1시간이 넘었으면 저절로 보내지 않습니다.
+$script:BootPath = Join-Path $AppDir 'resume.json'
+$script:RunKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$script:RunKeyName = 'KakaoSenderResume'
+$script:bootLive = $false
+$script:bootJob = $null
+$script:bootStarted = $false
+$script:bootSavedAt = [datetime]::MinValue
+$script:bootNetUntil = [datetime]::MinValue
+$script:bootNoted = $false
+$script:guardSeen = 0
+$script:runInfo = $null
+$script:runStartedAt = ''
+$script:rebootWhy = ''
+[NativeKakao]::ShutdownExe = Join-Path $env:SystemRoot 'System32\shutdown.exe'
+[NativeKakao]::RestartLog = Join-Path $AppDir 'reboots.txt'
+
+function Test-RebootEnabled {
+    try { return ([bool]$script:config.RebootEnabled -and (Test-WatchEnabled)) } catch { return $false }
+}
+
+# 이어서 할 일이 있는지 봅니다. 할 일이 없으면 다시 시작할 까닭도 없습니다.
+function Test-BootWork { return ([bool]$script:armed -or [bool]$script:running -or $null -ne $script:watch.Resume -or $null -ne $script:bootJob) }
+
+function Get-AutoStartCommand {
+    if ($script:IsExe -and $script:HostPath) { return ('"{0}" -AutoStart' -f $script:HostPath) }
+    return ('powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File "{0}" -AutoStart' -f (Join-Path $AppDir 'KakaoRoomScheduler.ps1'))
+}
+
+function Set-AutoStart([bool]$On) {
+    try {
+        if ($On) {
+            if (-not (Test-Path -LiteralPath $script:RunKeyPath)) { [void](New-Item -Path $script:RunKeyPath -Force) }
+            [void](New-ItemProperty -LiteralPath $script:RunKeyPath -Name $script:RunKeyName -Value (Get-AutoStartCommand) -PropertyType String -Force -ErrorAction Stop)
+        } elseif ($null -ne (Get-ItemProperty -LiteralPath $script:RunKeyPath -Name $script:RunKeyName -ErrorAction SilentlyContinue)) {
+            Remove-ItemProperty -LiteralPath $script:RunKeyPath -Name $script:RunKeyName -Force -ErrorAction Stop
+        }
+        return $true
+    } catch { return $false }
+}
+
+# 갑자기 꺼져도 남도록 디스크에 바로 씁니다.
+function Write-BootFile([object]$Job) {
+    $temp = "$($script:BootPath).tmp"
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($Job | ConvertTo-Json -Depth 4))
+    $stream = New-Object System.IO.FileStream($temp, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::WriteThrough)
+    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    Move-Item -LiteralPath $temp -Destination $script:BootPath -Force -ErrorAction Stop
+}
+
+# 지금 무엇을 하던 중인지 적습니다.
+#   wait   : 예약을 걸어 두고 기다리는 중
+#   run    : 보내는 중
+#   resume : 카카오톡이 꺼져 멈췄고, 다시 켜지면 남은 방을 보내려던 중
+function New-BootJob([datetime]$Now) {
+    $job = [pscustomobject]@{
+        Version = 1; At = $Now.ToString('yyyy-MM-dd HH:mm:ss'); Phase = 'wait'
+        Armed = [bool]$script:armed; NextAt = $script:dtSchedule.Value.ToString('yyyy-MM-dd HH:mm:ss')
+        RepeatDone = [int]$script:repeatDone; Mark = (Get-ContentMark)
+        Rooms = @(); Fresh = $false; RowsReady = $false; RunStartedAt = ''; Continued = $false; Doubt = @()
+    }
+    if ($script:running -and $null -ne $script:runInfo) {
+        $job.Phase = 'run'
+        $job.Armed = [bool]$script:runInfo.Armed
+        $job.Continued = [bool]$script:runInfo.Resume
+        # 손으로 보낸 것은 보내기 시작한 때부터 다음 회차를 셉니다. 걸어 둔 예약이 남아 있으면 그것을 씁니다.
+        if (-not $script:runInfo.Unattended -and -not ($script:runInfo.Armed -and $script:dtSchedule.Value -gt $Now)) { $job.NextAt = $script:runInfo.At.ToString('yyyy-MM-dd HH:mm:ss') }
+        $job.RowsReady = [bool]$script:runRowsReady
+        $job.RunStartedAt = [string]$script:runStartedAt
+        $job.Rooms = @(if (@($script:runTargets).Count -gt 0) { $script:runTargets } elseif (@($script:runInfo.Targets).Count -gt 0) { $script:runInfo.Targets } else { $script:config.Rooms })
+        $job.Doubt = @(@($script:doubtRooms.Keys) + @($script:sendingRoom) | Where-Object { $_ })
+    } elseif ($null -ne $script:watch.Resume) {
+        $job.Phase = 'resume'
+        $job.Rooms = @($script:watch.Resume.Rooms)
+        $job.Fresh = [bool]$script:watch.Resume.Fresh
+        $job.RunStartedAt = [string]$script:runStartedAt
+        $job.Mark = [string]$script:watch.Resume.Mark
+    }
+    return $job
+}
+
+function Clear-BootJob {
+    [NativeKakao]::GuardRestart = $false
+    try { if (Test-Path -LiteralPath $script:BootPath) { Remove-Item -LiteralPath $script:BootPath -Force -ErrorAction Stop } } catch { }
+    [void](Set-AutoStart $false)
+    $script:bootSavedAt = [datetime]::MinValue
+}
+
+# 하던 일을 적어 두거나, 할 일이 없으면 지웁니다. 자주 불려도 되도록 20초에 한 번만 씁니다.
+function Sync-BootJob([bool]$Force = $false) {
+    if (-not $script:bootLive) { return }
+    try {
+        [NativeKakao]::GuardKill = [bool](Test-WatchEnabled)
+        if ([NativeKakao]::GuardKilled -ne $script:guardSeen) {
+            $script:guardSeen = [NativeKakao]::GuardKilled
+            Write-RunLog '발송기까지 함께 멈춰 있어, 먹통이 된 카카오톡을 강제로 끝냈습니다.'
+        }
+        # 다시 켜진 뒤 이어서 할 일을 아직 시작하지 않았으면 그대로 둡니다.
+        if ($null -ne $script:bootJob) { return }
+        if (-not (Test-RebootEnabled) -or -not (Test-BootWork)) {
+            if ($script:bootSavedAt -ne [datetime]::MinValue -or [NativeKakao]::GuardRestart) { Clear-BootJob }
+            return
+        }
+        $now = Get-Date
+        if (-not $Force -and ($now - $script:bootSavedAt).TotalSeconds -lt 20) { return }
+        Write-BootFile (New-BootJob $now)
+        if ($script:bootSavedAt -eq [datetime]::MinValue -and -not (Set-AutoStart $true)) {
+            Write-RunLog '윈도우 시작 프로그램에 올리지 못했습니다. 컴퓨터가 다시 켜져도 발송기가 저절로 실행되지 않습니다.'
+        }
+        $script:bootSavedAt = $now
+        [NativeKakao]::GuardRestart = $true
+    } catch {
+        if (-not $script:bootNoted) { $script:bootNoted = $true; Write-RunLog "하던 일을 적어 두지 못했습니다: $($_.Exception.Message)" }
+    }
+}
+
+# 적어 둔 것을 읽습니다.
+#   none : 없음 / same : 컴퓨터가 다시 켜진 것이 아님 / old : 너무 오래됨 / go : 이어서 합니다
+function Read-BootJob([datetime]$BootedAt, [datetime]$Now) {
+    $none = [pscustomobject]@{ State = 'none'; Job = $null }
+    if (-not (Test-Path -LiteralPath $script:BootPath)) { return $none }
+    try {
+        $job = Get-Content -LiteralPath $script:BootPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $at = [datetime]::ParseExact([string]$job.At, 'yyyy-MM-dd HH:mm:ss', $null)
+        [void][datetime]::ParseExact([string]$job.NextAt, 'yyyy-MM-dd HH:mm:ss', $null)
+        foreach ($name in @('Phase', 'Armed', 'RepeatDone', 'Mark', 'Rooms', 'Fresh', 'RowsReady', 'RunStartedAt', 'Continued', 'Doubt')) {
+            if ($null -eq $job.PSObject.Properties[$name]) { return $none }
+        }
+    } catch { return $none }
+    $state = 'go'
+    if ($at -ge $BootedAt) { $state = 'same' }
+    elseif (($Now - $at).TotalMinutes -gt 60) { $state = 'old' }
+    return [pscustomobject]@{ State = $state; Job = $job }
+}
+
+# 다시 켜진 뒤 무엇을 할지 정합니다. Rooms 가 비어 있지 않으면 그 방들을 먼저 보냅니다.
+function Resolve-BootPlan([object]$Job, [object]$Progress, [datetime]$Now, [bool]$Repeat, [int]$Gap, [int]$Limit) {
+    $next = [datetime]::ParseExact([string]$Job.NextAt, 'yyyy-MM-dd HH:mm:ss', $null)
+    $plan = [pscustomobject]@{ Armed = [bool]$Job.Armed; NextAt = $next; RepeatDone = [int]$Job.RepeatDone; Rooms = @(); Fresh = $false; Note = '' }
+    if ([string]$Job.Phase -eq 'wait') { return $plan }
+
+    $match = ($null -ne $Progress -and [string]$Progress.StartedAt -and [string]$Progress.StartedAt -eq [string]$Job.RunStartedAt)
+    $doubt = (New-NameMap)
+    foreach ($name in @($Job.Doubt)) { if ($name) { $doubt[[string]$name] = $true } }
+    $left = @()
+    if ([string]$Job.Phase -eq 'resume' -or -not [bool]$Job.RowsReady) {
+        # 보내기 전이었거나, 남은 방을 이미 추려 둔 것입니다.
+        $plan.Fresh = if ([string]$Job.Phase -eq 'resume') { [bool]$Job.Fresh } else { -not [bool]$Job.Continued }
+        $left = @($Job.Rooms)
+    } elseif ($match) {
+        $pending = (New-NameMap)
+        foreach ($name in @(Get-ResumableRooms $Progress)) { $pending[$name] = $true }
+        $left = @(@($Job.Rooms) | Where-Object { $pending.ContainsKey([string]$_) })
+    }
+    if (-not $plan.Fresh -and -not $match) {
+        # 어디까지 갔는지 모르면 다시 보내지 않습니다. 두 번 갈 수 있습니다.
+        $left = @()
+        $plan.Note = '어디까지 보냈는지 알 수 없어 남은 방은 보내지 않습니다. 다음 회차부터 보냅니다.'
+    }
+    $plan.Rooms = @(@($left) | ForEach-Object { [string]$_ } | Where-Object { $_ -and -not $doubt.ContainsKey($_) })
+    if ($doubt.Count -gt 0) { $plan.Note = ("$($plan.Note) 보내던 방 $($doubt.Count)개는 갔는지 알 수 없어 다시 보내지 않습니다. 직접 확인해 주세요.").Trim() }
+
+    if ([string]$Job.Phase -eq 'run' -and $next -le $Now) {
+        # 보내던 그 회차가 예약된 회차였습니다. 다음 회차를 새로 겁니다.
+        $plan.Armed = ($Repeat -and (-not [bool]$Job.Continued -or [bool]$Job.Armed))
+        if ($Repeat -and -not [bool]$Job.Continued) {
+            $plan.RepeatDone++
+            if ($Limit -gt 0 -and $plan.RepeatDone -ge $Limit) { $plan.Armed = $false; $plan.RepeatDone = 0 }
+        }
+    } elseif ($next -le $Now -and -not $Repeat) { $plan.Armed = $false }
+    if ($plan.Armed) { while ($plan.NextAt -le $Now) { $plan.NextAt = $plan.NextAt.AddMinutes([Math]::Max(1, $Gap)) } }
+    return $plan
+}
+
+# 시작 화면을 지난 뒤 한 번 부릅니다. 예약을 되돌리고, 남은 방은 카카오톡이 준비되는 대로 보냅니다.
+function Start-BootJob {
+    $job = $script:bootJob
+    $script:bootJob = $null
+    if ($null -eq $job) { return }
+    $script:bootStarted = $true
+    $progress = Import-RunProgress
+    $plan = Resolve-BootPlan $job $progress (Get-Date) ([bool]$script:config.RepeatEnabled) ([Math]::Max(1, [int]$script:config.RepeatMinutes)) ([int]$script:config.RepeatCount)
+    Write-RunLog '컴퓨터가 다시 켜져 하던 일을 이어서 합니다.'
+    if ($plan.Note) { Write-RunLog $plan.Note }
+    $script:repeatDone = $plan.RepeatDone
+    $script:dtSchedule.Value = $plan.NextAt
+    $script:armed = $plan.Armed
+    $script:overlapNoted = $false
+    $btnArm.Enabled = -not $plan.Armed
+    $btnCancelArm.Enabled = $plan.Armed
+    if ($plan.Armed) { Write-RunLog "예약을 되돌렸습니다 → $($plan.NextAt.ToString('yyyy-MM-dd HH:mm'))" }
+    if (@($plan.Rooms).Count -gt 0) {
+        if (-not $plan.Fresh) { Restore-RunProgress $progress; $script:runStartedAt = [string]$progress.StartedAt }
+        $script:watch.Resume = [pscustomobject]@{ Rooms = @($plan.Rooms); Fresh = $plan.Fresh; Mark = [string]$job.Mark; At = (Get-Date); TabNoted = $false; ByHand = $false }
+        $script:watch.TabTries = 0
+        $script:watch.ForSend = $true
+        Write-RunLog "카카오톡이 준비되면 남은 방 $(@($plan.Rooms).Count)개를 보냅니다."
+    }
+    Update-RunButtons
+    Update-ResumeButtons
+    Sync-BootJob $true
+}
+
+# 다시 시작하기 전에 묻습니다. 아무도 없으면 시간이 지나 저절로 진행합니다.
+#   go : 진행 / cancel : 취소를 누름 / ready : 그 사이에 카카오톡이 돌아옴
+function Show-RestartCountdown([string]$Why, [int]$Seconds = 60) {
+    $dialog = New-Object System.Windows.Forms.Form
+    try { if ($null -ne $script:appIcon) { $dialog.Icon = $script:appIcon } } catch { }
+    $dialog.Text = '컴퓨터를 다시 시작합니다'
+    $dialog.StartPosition = 'CenterScreen'
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.MinimizeBox = $false
+    $dialog.MaximizeBox = $false
+    $dialog.TopMost = $true
+    $dialog.BackColor = $Theme.Bg
+    $dialog.Font = $FontBase
+    $dialog.ClientSize = (New-UiSize 480 230)
+    $body = New-CardLabel $dialog "카카오톡을 다시 켜도 풀리지 않아 컴퓨터를 다시 시작합니다.`r`n`r`n까닭: $Why`r`n`r`n저장하지 않은 다른 작업은 사라집니다. 필요하시면 [취소] 를 눌러 주세요." 24 20 432 130 $FontBase $Theme.Ink
+    $body.BackColor = $Theme.Bg
+    $left = New-CardLabel $dialog '' 24 180 180 24 $FontSmall $Theme.Muted
+    $left.BackColor = $Theme.Bg
+    $btnNow = New-AppButton $dialog '지금 다시 시작' 214 172 132 40
+    $btnNo = New-AppButton $dialog '취소' 356 172 100 40 'primary'
+    $script:restartPick = ''
+    $btnNow.Add_Click({ $script:restartPick = 'go' })
+    $btnNo.Add_Click({ $script:restartPick = 'cancel' })
+    $dialog.Add_FormClosing({ if (-not $script:restartPick) { $script:restartPick = 'cancel' } })
+    $until = (Get-Date).AddSeconds($Seconds)
+    $look = (Get-Date).AddSeconds(3)
+    $dialog.Show()
+    try {
+        while (-not $script:restartPick) {
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 50
+            $now = Get-Date
+            $left.Text = "$([Math]::Max(0, [int][Math]::Ceiling(($until - $now).TotalSeconds)))초 뒤 다시 시작합니다."
+            if ($now -ge $look) {
+                $look = $now.AddSeconds(3)
+                if ($script:watch.KillPid -eq 0 -and (Get-KakaoStateSafe) -eq 'ready') { $script:restartPick = 'ready' }
+            }
+            if (-not $script:restartPick -and $now -ge $until) { $script:restartPick = 'go' }
+        }
+        return $script:restartPick
+    } finally { $dialog.Dispose() }
+}
+
+function Request-ComputerRestart([string]$Why) {
+    if (-not (Test-RebootEnabled) -or $script:running -or -not (Test-BootWork)) { return }
+    $count = [NativeKakao]::RecentRestarts()
+    if ($count -ge [NativeKakao]::RestartMax) {
+        Write-RunLog "$([NativeKakao]::RestartHours)시간 안에 컴퓨터를 이미 $($count)번 다시 시작해서 더는 하지 않습니다. 카카오톡을 직접 확인해 주세요."
+        return
+    }
+    Write-RunLog "카카오톡을 다시 켜도 풀리지 않습니다($Why). 60초 뒤 컴퓨터를 다시 시작합니다."
+    $pick = Show-RestartCountdown $Why 60
+    if ($pick -eq 'cancel') { Write-RunLog '[취소] 를 누르셔서 컴퓨터를 다시 시작하지 않습니다.'; return }
+    if ($pick -eq 'ready') { Write-RunLog '카카오톡이 돌아와 컴퓨터를 다시 시작하지 않습니다.'; Reset-KakaoWatch; return }
+    # 그 사이에 예약을 끄셨거나 보내기 시작했으면 하지 않습니다.
+    if ($script:running -or -not (Test-RebootEnabled) -or -not (Test-BootWork)) { return }
+    try {
+        if ($null -ne $script:bootJob) {
+            $script:bootJob.At = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+            Write-BootFile $script:bootJob
+        } else { Write-BootFile (New-BootJob (Get-Date)) }
+        if (-not (Set-AutoStart $true)) { throw '윈도우 시작 프로그램에 올리지 못했습니다.' }
+        $script:bootSavedAt = Get-Date
+    } catch {
+        # 다시 켜져도 이어서 하지 못한다면 다시 시작할 까닭이 없습니다.
+        Write-RunLog "하던 일을 적어 두지 못해 컴퓨터를 다시 시작하지 않습니다: $($_.Exception.Message)"
+        return
+    }
+    Write-RunLog '컴퓨터를 다시 시작합니다. 켜지면 이어서 합니다.'
+    Write-LogFlush $true
+    $code = [NativeKakao]::Restart(5)
+    if ($code -ne 0) { Write-RunLog "윈도우가 다시 시작을 받아들이지 않았습니다. (코드 $code)" }
+}
+
 # 계정 관리 화면에 보여 줄 말입니다.
 function Get-WatchStateText {
     $w = $script:watch
@@ -7665,6 +8089,7 @@ function Get-WatchStateText {
         'none' { '꺼져 있습니다' } 'crashed' { '오류 보고 창이 떠 있습니다' } 'hung' { '응답하지 않습니다' } default { '켜지는 중이거나 알아보지 못한 화면입니다' }
     }
     $lines += "지금 카카오톡: $now"
+    if (Test-RebootEnabled) { $lines += "그래도 안 되면 컴퓨터를 다시 시작합니다. (최근 $([NativeKakao]::RestartHours)시간 동안 $([NativeKakao]::RecentRestarts())번 했습니다)" }
     if ($w.Note) { $lines += "마지막 알림: $($w.Note)" }
     return ($lines -join [Environment]::NewLine)
 }
@@ -7874,7 +8299,7 @@ $script:TourSteps = @(
 $script:config = Import-AppConfig
 
 if ($SelfTest) {
-    $required = @('Rooms', 'KnownRooms', 'RoomTypes', 'RoomListNames', 'Groups', 'QuietEnabled', 'QuietStart', 'QuietEnd', 'HolidayMode', 'HolidayIntervalMultiplier', 'SkipWeekend', 'ExtraHolidays', 'AutoDownloadUpdate', 'SkipSendConfirm', 'RepeatEnabled', 'RepeatMinutes', 'RepeatCount', 'BatchSize', 'BatchRestMinutes', 'Message', 'Attachments', 'ScheduledAt', 'IntervalSeconds', 'DryRun', 'ScanPages', 'TestRoom', 'AttachmentWaitMs', 'OpenTimeoutMs', 'SettleMs', 'PreloadRooms', 'PreloadDone', 'TruncatedRooms', 'HolidayRules', 'SentDays', 'RoomKinds', 'Roster', 'RosterScannedAt', 'ScanExactNames', 'Templates', 'RetryCount', 'CloseAfterSend', 'GroupPhotos', 'PhotoBatchSize', 'AutoCheckUpdate', 'TourDone', 'InstanceMap', 'MultiEnabled', 'KakaoCount', 'SkipUpdateVersion', 'KakaoWatchEnabled', 'KakaoAutoResume', 'KakaoExePath', 'Calibration')
+    $required = @('Rooms', 'KnownRooms', 'RoomTypes', 'RoomListNames', 'Groups', 'QuietEnabled', 'QuietStart', 'QuietEnd', 'HolidayMode', 'HolidayIntervalMultiplier', 'SkipWeekend', 'ExtraHolidays', 'AutoDownloadUpdate', 'SkipSendConfirm', 'RepeatEnabled', 'RepeatMinutes', 'RepeatCount', 'BatchSize', 'BatchRestMinutes', 'Message', 'Attachments', 'ScheduledAt', 'IntervalSeconds', 'DryRun', 'ScanPages', 'TestRoom', 'AttachmentWaitMs', 'OpenTimeoutMs', 'SettleMs', 'PreloadRooms', 'PreloadDone', 'TruncatedRooms', 'HolidayRules', 'SentDays', 'RoomKinds', 'Roster', 'RosterScannedAt', 'ScanExactNames', 'Templates', 'RetryCount', 'CloseAfterSend', 'GroupPhotos', 'PhotoBatchSize', 'AutoCheckUpdate', 'TourDone', 'InstanceMap', 'MultiEnabled', 'KakaoCount', 'SkipUpdateVersion', 'KakaoWatchEnabled', 'KakaoAutoResume', 'RebootEnabled', 'KakaoExePath', 'Calibration')
     foreach ($name in $required) {
         if ($null -eq $script:config.PSObject.Properties[$name]) { throw "필수 설정 항목 누락: $name" }
     }
@@ -7884,6 +8309,9 @@ if ($SelfTest) {
     # 기준을 꺼짐으로 고정하고, 켠 상태를 보는 시험은 그때그때 직접 켭니다.
     $script:config.MultiEnabled = $false
     $script:config.KakaoWatchEnabled = $false
+    $script:config.RebootEnabled = $false
+    # 점검하다가 컴퓨터가 다시 시작되는 일이 절대 없게 합니다.
+    [NativeKakao]::ShutdownExe = ''
     foreach ($name in @('SearchIconOffset')) {
         if ($null -eq $script:config.Calibration.PSObject.Properties[$name]) { throw "필수 보정 항목 누락: $name" }
     }
@@ -9405,6 +9833,90 @@ if ($SelfTest) {
         }
     }
 
+    # ----- 컴퓨터를 다시 시작하고 이어서 하기 -----
+    # 진짜로 다시 시작하지도, 윈도우 시작 프로그램을 건드리지도 않습니다.
+    & {
+        $keepBoot = @($script:BootPath, [NativeKakao]::RestartLog, $script:watch, $script:runInfo, $script:running, $script:runTargets, $script:runRowsReady, $script:runStartedAt, $script:sendingRoom, $script:doubtRooms, $script:armed, $script:stuckStreak)
+        $work = Join-Path ([System.IO.Path]::GetTempPath()) ('kakao-boot-' + [guid]::NewGuid().ToString('N'))
+        [void](New-Item -ItemType Directory -Path $work)
+        try {
+            if ([NativeKakao]::Restart(5) -ne -1) { throw '점검 중인데 컴퓨터를 다시 시작하려 했습니다' }
+            $script:BootPath = Join-Path $work 'resume.json'
+            [NativeKakao]::RestartLog = Join-Path $work 'reboots.txt'
+            $now = Get-Date '2026-01-05 10:00:00'
+            $fmt = 'yyyy-MM-dd HH:mm:ss'
+            if ([NativeKakao]::RecentRestarts() -ne 0) { throw '다시 시작한 적이 없는데 있다고 합니다' }
+            Set-Content -LiteralPath ([NativeKakao]::RestartLog) -Value @((Get-Date).AddHours(-7).ToString($fmt), (Get-Date).AddHours(-1).ToString($fmt), 'x', (Get-Date).ToString($fmt))
+            if ([NativeKakao]::RecentRestarts() -ne 2) { throw '최근에 다시 시작한 횟수를 잘못 셌습니다' }
+
+            # 보내던 중에 적은 것이 그대로 돌아오는지 봅니다.
+            function Get-ContentMark { return 'mark' }
+            $script:dtSchedule = [pscustomobject]@{ Value = $now.AddMinutes(-3) }
+            $script:watch = New-KakaoWatch
+            $script:running = $true; $script:armed = $false; $script:repeatDone = 1
+            $script:runInfo = [pscustomobject]@{ Armed = $true; Unattended = $true; At = $now.AddMinutes(-3); Resume = $false; Targets = @() }
+            $script:runTargets = @('가', '나', '다', '라'); $script:runRowsReady = $true; $script:runStartedAt = '2026-01-05 09:57:01'
+            $script:sendingRoom = '나'; $script:doubtRooms = (New-NameMap)
+            Write-BootFile (New-BootJob $now)
+            foreach ($case in @(@(1, 5, 'go'), @(-1, 5, 'same'), @(1, 90, 'old'))) {
+                $got = (Read-BootJob $now.AddMinutes($case[0]) $now.AddMinutes($case[1])).State
+                if ($got -ne $case[2]) { throw "다시 켜진 것을 잘못 보았습니다: $($case[2]) 대신 $got" }
+            }
+            $job = (Read-BootJob $now.AddMinutes(1) $now.AddMinutes(5)).Job
+            $rows = @(foreach ($pair in @(@('가', '발송 완료'), @('나', '대기'), @('다', '대기'), @('라', '실패'))) { [pscustomobject]@{ Name = $pair[0]; Status = $pair[1] } })
+            $saved = [pscustomobject]@{ StartedAt = '2026-01-05 09:57:01'; Rooms = $rows }
+            $plan = Resolve-BootPlan $job $saved $now.AddMinutes(5) $true 30 0
+            if ((@($plan.Rooms) -join ',') -ne '다,라' -or $plan.Fresh) { throw "남은 방을 잘못 골랐습니다: $(@($plan.Rooms) -join ',')" }
+            if (-not $plan.Armed -or $plan.NextAt -ne $now.AddMinutes(27) -or $plan.RepeatDone -ne 2) { throw '다음 회차를 잘못 걸었습니다' }
+            if ((Resolve-BootPlan $job $saved $now.AddMinutes(5) $true 30 2).Armed) { throw '정한 횟수를 넘겨 또 보내려 했습니다' }
+            if ((Resolve-BootPlan $job $saved $now.AddMinutes(5) $false 30 0).Armed) { throw '한 번만 보내는 예약을 되풀이하려 했습니다' }
+            # 어디까지 보냈는지 모르면 한 방도 다시 보내지 않습니다.
+            foreach ($bad in @($null, [pscustomobject]@{ StartedAt = '2026-01-04 09:00:00'; Rooms = $rows })) {
+                $plan = Resolve-BootPlan $job $bad $now.AddMinutes(5) $true 30 0
+                if (@($plan.Rooms).Count -ne 0 -or -not $plan.Armed) { throw '어디까지 보냈는지 모르는데 다시 보내려 했습니다' }
+            }
+            # 아직 한 방도 보내기 전이었으면 모두 보냅니다.
+            $script:runRowsReady = $false; $script:sendingRoom = ''
+            $plan = Resolve-BootPlan (New-BootJob $now) $null $now.AddMinutes(5) $true 30 0
+            if (@($plan.Rooms).Count -ne 4 -or -not $plan.Fresh) { throw '보내기 전에 꺼졌는데 모두 보내지 않습니다' }
+            # 손으로 보내던 중이면 보내기 시작한 때부터 셉니다.
+            $script:runInfo.Unattended = $false; $script:runInfo.Armed = $false; $script:dtSchedule.Value = $now.AddMinutes(12)
+            $plan = Resolve-BootPlan (New-BootJob $now) $null $now.AddMinutes(5) $true 30 0
+            if (-not $plan.Armed -or $plan.NextAt -ne $now.AddMinutes(27)) { throw '손으로 보내던 중에 꺼지면 반복이 이어지지 않습니다' }
+            # 기다리던 중이면 예약만 되돌립니다. 그 사이에 시각이 지났으면 바로 나가도록 그대로 둡니다.
+            $script:running = $false; $script:armed = $true
+            foreach ($at in @(12, 2)) {
+                $script:dtSchedule.Value = $now.AddMinutes($at)
+                $plan = Resolve-BootPlan (New-BootJob $now) $saved $now.AddMinutes(5) $true 30 0
+                if (-not $plan.Armed -or $plan.NextAt -ne $now.AddMinutes($at) -or @($plan.Rooms).Count -ne 0) { throw '걸어 둔 예약을 되돌리지 못했습니다' }
+            }
+            # 카카오톡이 꺼져 기다리던 중이면 남은 방만 보냅니다.
+            $script:watch.Resume = [pscustomobject]@{ Rooms = @('다'); Fresh = $false; Mark = 'mark'; At = $now; TabNoted = $false; ByHand = $false }
+            $plan = Resolve-BootPlan (New-BootJob $now) $saved $now.AddMinutes(5) $true 30 0
+            if ((@($plan.Rooms) -join ',') -ne '다' -or $plan.NextAt -ne $now.AddMinutes(32)) { throw '카카오톡을 기다리던 방을 잃어버렸습니다' }
+
+            # 다시 켜서 풀릴 고장일 때만 컴퓨터를 다시 시작합니다.
+            $script:rebootWhy = ''
+            Stop-KakaoWatch '로그인되지 않았습니다' $now
+            if ($script:rebootWhy) { throw '비밀번호 문제인데 컴퓨터를 다시 시작하려 했습니다' }
+            Stop-KakaoWatch '다시 켜지지 않았습니다' $now $true
+            if (-not $script:rebootWhy) { throw '카카오톡이 켜지지 않는데 다음 단계로 넘어가지 않습니다' }
+            $script:rebootWhy = ''
+            $script:stuckStreak = 0
+            1..3 | ForEach-Object { Add-SlowOutcome $false 'ROOM_OPEN_FAILED — x' }
+            1..3 | ForEach-Object { Add-SlowOutcome $false 'SEND_VERIFY_FAILED — x' }
+            if ($script:stuckStreak -ne 3) { throw '갔을 수도 있는 실패까지 먹통으로 셌습니다' }
+            Add-SlowOutcome $true ''
+            if ($script:stuckStreak -ne 0) { throw '보내기가 되었는데 먹통으로 봅니다' }
+            Write-Output '  다시 시작하고 이어서 하기 OK — 남은 방만, 보내던 방은 빼고, 예약과 횟수 그대로'
+        } finally {
+            Reset-SlowFactor
+            $script:BootPath = $keepBoot[0]; [NativeKakao]::RestartLog = $keepBoot[1]; $script:watch = $keepBoot[2]; $script:runInfo = $keepBoot[3]; $script:running = $keepBoot[4]
+            $script:runTargets = $keepBoot[5]; $script:runRowsReady = $keepBoot[6]; $script:runStartedAt = $keepBoot[7]; $script:sendingRoom = $keepBoot[8]; $script:doubtRooms = $keepBoot[9]; $script:armed = $keepBoot[10]; $script:stuckStreak = $keepBoot[11]
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     # ----- 계정과 자동 복구 -----
     # 진짜 카카오톡도, 이 PC 에 저장된 계정도 건드리지 않습니다.
     & {
@@ -9750,6 +10262,7 @@ function Enter-SingleInstance {
         return $true
     }
     if ($createdNew) { return $true }
+    if ($AutoStart) { return $false }
 
     # 이미 실행 중입니다. 기존 창을 찾아 앞으로 가져옵니다.
     $existing = [IntPtr]::Zero
@@ -9779,8 +10292,17 @@ function Exit-SingleInstance {
 # 점검 모드는 화면을 만들어 보기만 하고 카카오톡을 건드리지 않습니다.
 # 실행 중인 앱과 겹쳐도 문제가 없으므로 중복 실행 검사를 건너뜁니다.
 # 이걸 안 하면 앱을 켜 둔 채로는 점검을 돌릴 수 없습니다.
+$bootRead = $null
 if (-not $UiSmokeTest -and -not $ScreenshotDir) {
     if (-not (Enter-SingleInstance)) { exit 0 }
+    $bootRead = Read-BootJob ([NativeKakao]::BootedAt()) (Get-Date)
+    if ($bootRead.State -eq 'go' -and (Test-RebootEnabled)) { $script:bootJob = $bootRead.Job }
+    elseif ($bootRead.State -eq 'none' -and $AutoStart) {
+        # 이어서 할 일이 없는데 남아 있던 것입니다. 지우고 조용히 끝냅니다.
+        [void](Set-AutoStart $false)
+        Exit-SingleInstance
+        exit 0
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -11527,7 +12049,7 @@ $btnAccountSave = New-AppButton $cardAccounts '계정 저장' 418 296 200 40 'pr
 $btnAccountNew = New-AppButton $cardAccounts '새로 적기' 628 296 132 40 'ghost'
 [void](New-CardLabel $cardAccounts '비밀번호는 암호화해서 이 PC 에만 저장합니다. 다른 PC 나 다른 윈도우 계정에서는 풀리지 않습니다.' 24 342 736 22 $FontSmall $Theme.Muted)
 
-$cardWatch = New-Card $pageAccounts 28 396 784 236 '튕겼을 때 자동 복구' '카카오톡이 꺼지면 다시 켜고 로그인합니다. 직접 끄셔도 다시 켜지니, 끄시려면 먼저 체크를 풀어 주세요.'
+$cardWatch = New-Card $pageAccounts 28 396 784 290 '튕겼을 때 자동 복구' '카카오톡이 꺼지면 다시 켜고 로그인합니다. 직접 끄셔도 다시 켜지니, 끄시려면 먼저 체크를 풀어 주세요.'
 $script:chkWatch = New-Object System.Windows.Forms.CheckBox
 $script:chkWatch.Text = '카카오톡이 꺼지면 다시 켜고, 사용 중인 계정으로 로그인합니다'
 $script:chkWatch.Checked = [bool]$script:config.KakaoWatchEnabled
@@ -11544,9 +12066,18 @@ $script:chkAutoResume.Size = (New-UiSize 560 26)
 $script:chkAutoResume.BackColor = $Theme.Card
 $script:chkAutoResume.Font = $FontBase
 $cardWatch.Controls.Add($script:chkAutoResume)
+$script:chkReboot = New-Object System.Windows.Forms.CheckBox
+$script:chkReboot.Text = '그래도 안 되면 컴퓨터를 다시 시작하고, 켜지면 이어서 보냅니다'
+$script:chkReboot.Checked = [bool]$script:config.RebootEnabled
+$script:chkReboot.Location = (New-UiPoint 24 136)
+$script:chkReboot.Size = (New-UiSize 560 26)
+$script:chkReboot.BackColor = $Theme.Card
+$script:chkReboot.Font = $FontBase
+$cardWatch.Controls.Add($script:chkReboot)
+[void](New-CardLabel $cardWatch '윈도우가 켜질 때 암호나 PIN 을 물으면 그 화면에서 멈춥니다. 암호 없이 켜지는 PC 에서 쓰세요.' 42 164 718 22 $FontSmall $Theme.Muted)
 $btnLoginNow = New-AppButton $cardWatch '지금 로그인' 604 76 156 38 'strong'
 $btnWatchState = New-AppButton $cardWatch '상태 보기' 604 122 156 38
-$script:lblWatchState = New-CardLabel $cardWatch '' 24 166 736 62 $FontSmall $Theme.Sub
+$script:lblWatchState = New-CardLabel $cardWatch '' 24 196 736 84 $FontSmall $Theme.Sub
 
 $pageLog = New-Page 'log'
 $cardLog = New-Card $pageLog 28 12 784 636 '실행 기록' '날짜별 파일로도 저장됩니다.'
@@ -13117,6 +13648,7 @@ function Wait-Interruptible([int]$Seconds) {
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
         if (Test-RunInterrupted) { return $true }
+        Sync-BootJob
         Start-Sleep -Milliseconds 150
     }
     return $false
@@ -13310,6 +13842,7 @@ function Start-Schedule([bool]$Confirm = $true) {
     Write-RunLog ("예약 켬: 다음 발송 {0}{1}" -f $script:dtSchedule.Value.ToString('yyyy-MM-dd HH:mm:ss'), $(if ($skipWhy) { " ($skipWhy)" } else { '' }))
     Update-RunButtons
     Sync-ConfigFromForm
+    Sync-BootJob $true
     return $true
 }
 
@@ -13323,6 +13856,7 @@ function Stop-Schedule {
     Set-StatusPill '준비됨' 'idle'
     Write-RunLog '예약 끔'
     Update-RunButtons
+    Sync-BootJob $true
 }
 function Update-RunButtons {
     # 상단은 언제나 두 자리입니다.
@@ -13385,6 +13919,8 @@ function Start-BroadcastAsync([string[]]$Targets = $null, [bool]$Resume = $false
     $script:cancelRequested = $false
     $script:pauseRequested = $false
     Reset-KakaoLost
+    $script:runInfo = [pscustomobject]@{ Armed = $wasArmed; Unattended = $Unattended; At = $startedAt; Resume = $Resume; Targets = @(@($Targets) | Where-Object { $_ }) }
+    Sync-BootJob $true
     # 보내는 동안에는 컴퓨터가 잠들지 않게 붙잡아 둡니다.
     # 아래 finally 에서 반드시 풀어 줍니다. 풀지 않으면 계속 안 잡니다.
     try { [NativeKakao]::KeepAwake($true) } catch { }
@@ -13458,6 +13994,7 @@ function Start-BroadcastAsync([string[]]$Targets = $null, [bool]$Resume = $false
             Write-RunLog "걸어 둔 예약은 그대로입니다 → $($after.From.ToString('yyyy-MM-dd HH:mm'))"
         } else { Start-RepeatIfNeeded $after.From; Update-RunButtons }
     } catch { }
+    Sync-BootJob $true
     # 한 회차가 끝날 때마다 쌓인 것을 비웁니다.
     try { [void](Clear-AppMemory) } catch { }
     # 이제 알립니다. 잘 끝났으면 아무 창도 뜨지 않습니다.
@@ -14375,6 +14912,7 @@ $btnAccountDelete.Add_Click({
 })
 $script:chkWatch.Add_CheckedChanged({
     Set-ConfigValue 'KakaoWatchEnabled' ([bool]$script:chkWatch.Checked)
+    if (-not $script:chkWatch.Checked) { $script:chkReboot.Checked = $false }
     Reset-KakaoWatch
     Request-AutoSave
     Update-WatchLabel
@@ -14382,6 +14920,22 @@ $script:chkWatch.Add_CheckedChanged({
 $script:chkAutoResume.Add_CheckedChanged({
     Set-ConfigValue 'KakaoAutoResume' ([bool]$script:chkAutoResume.Checked)
     Request-AutoSave
+})
+$script:chkReboot.Add_CheckedChanged({
+    if ($script:chkReboot.Checked) {
+        $ask = "카카오톡을 강제로 끝내고 다시 켜도 풀리지 않으면 컴퓨터를 다시 시작합니다.`r`n`r`n" +
+               "· 예약이 켜져 있거나 보내는 중일 때만 합니다.`r`n" +
+               "· 60초 전에 알리고, 그동안 [취소] 할 수 있습니다.`r`n" +
+               "· 저장하지 않은 다른 작업(문서 등)은 사라집니다.`r`n" +
+               "· 켜질 때 윈도우 암호나 PIN 을 물으면 거기서 멈춥니다.`r`n`r`n" +
+               "켤까요?"
+        if ([FrontMessageBox]::Show($ask, '컴퓨터 다시 시작', 'YesNo', 'Warning') -ne 'Yes') { $script:chkReboot.Checked = $false; return }
+        if (-not $script:chkWatch.Checked) { $script:chkWatch.Checked = $true }
+    }
+    Set-ConfigValue 'RebootEnabled' ([bool]$script:chkReboot.Checked)
+    Request-AutoSave
+    Sync-BootJob $true
+    Update-WatchLabel
 })
 $btnWatchState.Add_Click({ Update-WatchLabel })
 $btnLoginNow.Add_Click({
@@ -14412,7 +14966,16 @@ $watchTimer.Add_Tick({
     $watchTimer.Stop()
     try {
         $before = [string]$script:watch.Note
+        # 막 켜진 컴퓨터는 인터넷이 늦게 붙습니다. 그 전에 로그인하면 실패합니다.
+        if ($null -ne $script:bootJob -and (Get-Date) -lt $script:bootNetUntil -and -not [System.Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()) { return }
         Invoke-KakaoWatchTick
+        Sync-BootJob
+        if ($script:rebootWhy) {
+            $why = $script:rebootWhy
+            $script:rebootWhy = ''
+            Update-WatchLabel
+            Request-ComputerRestart $why
+        }
         if ($before -ne [string]$script:watch.Note) { Update-WatchLabel }
     } catch { Write-RunLog "카카오톡 자동 복구 오류: $($_.Exception.Message)" }
     finally { $watchTimer.Start() }
@@ -14522,6 +15085,13 @@ $timer.Add_Tick({
 $timer.Start()
 
 $script:form.Add_FormClosing({
+    # 컴퓨터가 꺼지는 중이면 묻지 않습니다. 물어보는 창 때문에 꺼지지 못합니다.
+    # 하던 일은 적어 두었으므로 지우지 않습니다.
+    if ([string]$_.CloseReason -eq 'WindowsShutDown') {
+        Sync-BootJob $true
+        try { Write-LogFlush $true } catch { }
+        return
+    }
     if ($script:running) {
         [FrontMessageBox]::Show('작업이 실행 중입니다. 끝난 뒤에 닫아 주세요.', '종료 불가') | Out-Null
         $_.Cancel = $true
@@ -14534,6 +15104,7 @@ $script:form.Add_FormClosing({
         }
     }
     try { Sync-ConfigFromForm } catch { }
+    if ($script:bootLive) { $script:bootJob = $null; Clear-BootJob }
     Exit-SingleInstance
 })
 
@@ -14543,6 +15114,8 @@ $startupTimer.Add_Tick({
     $startupTimer.Stop()
     try { [void](Update-KakaoStateLabel) } catch { }
     try { Update-LimitStateLabel } catch { }
+    # 컴퓨터가 다시 켜져 저절로 실행된 것이면 아무것도 묻지 않습니다. 눌러 줄 사람이 없습니다.
+    if ($script:bootStarted) { return }
     # 확인 전용은 설정에 저장되어 껐다 켜도 그대로 남습니다.
     # 그 상태로는 무엇을 눌러도 한 통도 나가지 않는데, 화면은 '완료' 라고만 합니다.
     # 켤 때 한 번 짚어 드립니다. 여기서 바로 실제 발송으로 바꿀 수 있습니다.
@@ -14720,7 +15293,7 @@ function Show-SplashScreen {
     if ($instances.Count -eq 0) {
         & $setStep 'instance' '실패' $(if ($seenState -eq 'login') { '로그인을 기다립니다.' } elseif ($seenState -eq 'crashed' -or $seenState -eq 'hung') { '카카오톡이 다시 켜지기를 기다립니다.' } else { '카카오톡을 먼저 실행해 주세요.' })
     } else {
-        if ($instances.Count -gt 1) {
+        if ($instances.Count -gt 1 -and $null -eq $script:bootJob) {
             $names = @($instances | ForEach-Object { Get-KakaoInstanceLabel $_ })
             $pick = Show-FrontInput (
                 "카카오톡이 여러 개 실행 중입니다. 사용할 번호를 입력하세요.`r`n`r`n" +
@@ -14765,7 +15338,7 @@ function Show-SplashScreen {
     # 5) 최신 배포 확인
     & $setStep 'update' '진행' '최신 배포를 확인합니다...'
     $release = $null
-    if (-not $NoUpdateCheck) {
+    if (-not $NoUpdateCheck -and $null -eq $script:bootJob) {
         try { $release = Get-LatestRelease } catch { }
     }
     if ($null -eq $release) {
@@ -14797,9 +15370,20 @@ function Show-SplashScreen {
     # 카카오톡 때문에 멈춰 있으면, 로그인되어 채팅방 목록이 보이는 대로 [다시 확인] 을 대신 누릅니다.
     $kakaoWait = (-not $mustUpdate -and ($script:splashState['kakao'].Status -ne '확인' -or $script:splashState['instance'].Status -ne '확인'))
     $nextLook = (Get-Date).AddSeconds(2)
+    # 컴퓨터가 다시 켜져 저절로 실행된 것이면 단추도 대신 누릅니다. 그 사이에 [종료] 를 누르실 수 있습니다.
+    $autoAt = [datetime]::MaxValue
+    if ($null -ne $script:bootJob) {
+        if ($btnStart.Visible) { $autoAt = (Get-Date).AddSeconds(10) } elseif (-not $kakaoWait) { $autoAt = (Get-Date).AddSeconds(20) }
+    }
+    $shown = -1
     while ($splash.Visible) {
         [System.Windows.Forms.Application]::DoEvents()
         Start-Sleep -Milliseconds 40
+        if ($autoAt -ne [datetime]::MaxValue -and $splash.Visible) {
+            $secs = [int][Math]::Ceiling(($autoAt - (Get-Date)).TotalSeconds)
+            if ($secs -le 0) { $script:splashResult = $(if ($btnStart.Visible) { 'start' } else { 'auto' }); $splash.Close(); continue }
+            if ($btnStart.Visible -and $secs -ne $shown) { $shown = $secs; $btnStart.Tag.Label = "시작 ($secs)"; $btnStart.Invalidate() }
+        }
         if ($kakaoWait -and $splash.Visible -and (Get-Date) -ge $nextLook) {
             if (Test-SplashRetry) { $script:splashResult = 'auto'; $splash.Close() }
             $nextLook = (Get-Date).AddSeconds(2)
@@ -15064,6 +15648,18 @@ public class ProbeDialogKiller {
 }
 
 $script:form.Add_Shown({
+    $script:bootLive = $true
+    [NativeKakao]::StartGuard()
+    if ($null -ne $script:bootJob) {
+        Write-RunLog '컴퓨터가 다시 켜졌습니다. 카카오톡이 준비되면 저절로 시작합니다.'
+        # 카카오톡이 윈도우와 함께 저절로 켜져 창이 숨어 있어도 채팅 목록을 열게 합니다.
+        $script:watch.Acted = $true
+        $script:watch.ForSend = $true
+        $script:bootNetUntil = (Get-Date).AddSeconds(90)
+    } else {
+        if ($null -ne $bootRead -and $bootRead.State -eq 'old') { Write-RunLog '컴퓨터가 멈춘 지 1시간이 넘어 저절로 이어서 보내지 않습니다. 필요하시면 [예약 시작] 을 눌러 주세요.' }
+        Clear-BootJob
+    }
     # 카카오톡이 꺼져 있으면 시작 화면이 떠 있는 동안에도 켜고 로그인합니다.
     $watchTimer.Start()
     # 시작 화면에서 순서대로 점검합니다. 문제가 있으면 다음 화면으로 넘어가지 않습니다.
@@ -15090,7 +15686,8 @@ $script:form.Add_Shown({
     }
     [void](Update-KakaoStateLabel)
     Update-LimitStateLabel
-    if (-not [bool]$script:config.TourDone) {
+    if ($null -ne $script:bootJob) { try { Start-BootJob } catch { Write-RunLog "하던 일을 이어서 하지 못했습니다: $($_.Exception.Message)" } }
+    elseif (-not [bool]$script:config.TourDone) {
         Write-RunLog '처음 실행이라 사용 가이드를 표시합니다.'
         Show-GuideTour
     }
